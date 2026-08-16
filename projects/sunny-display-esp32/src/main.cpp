@@ -33,12 +33,20 @@
 // ---------------------------------------------------------------------------
 #define TOUCH_VALIDATION_BOOT 0
 
-extern const lv_image_dsc_t sunny_home_image;    // full approved Home, 320x240
-extern const lv_image_dsc_t sunny_header_image;  // shared logo+stage/nav header, 320x120
-                                                 // (rows 0..119 of the Home capture, Sunny's
-                                                 // flower-top sliver background-filled -- the
-                                                 // approved STATUS/DIAG pages show the stage
-                                                 // without Sunny; see assets/reference/)
+extern const lv_image_dsc_t sunny_home_bg_image;  // Home background layer, 320x240
+                                                  // (gradient + glow + IDLE badge +
+                                                  // Idle button; no header, no Sunny)
+extern const lv_image_dsc_t sunny_idle_sprite;    // Sunny idle pose, 133x120 RGB565A8
+                                                  // (rendered from approved source
+                                                  // hb01.png; the foreground layer
+                                                  // future animation frames replace)
+extern const lv_image_dsc_t sunny_header_image;   // shared LOGO-FREE stage/nav header,
+                                                  // 320x146, mounted at the top of every
+                                                  // runtime screen (the logo now lives on
+                                                  // the loading screen only)
+extern const lv_image_dsc_t sunny_loading_logo;   // "Sunny by Do Better Design", 260x87
+                                                  // RGB565A8 -- loading-screen branding,
+                                                  // never shown during normal runtime
 
 namespace {
 // Sunny palette -- from the approved SunnyUI theme (src/theme/sunny.css).
@@ -50,7 +58,7 @@ constexpr uint32_t COL_SUNFLOWER = 0xF6B92B;
 constexpr uint32_t COL_ORANGE = 0xFF8A30;
 constexpr uint32_t COL_GREEN = 0x63B857;
 
-constexpr int HEADER_H = 120;  // shared header height; content region is y 120..240
+constexpr int HEADER_H = 146;  // logo-free full-width header at top of screen; content y 146..240
 
 lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
@@ -79,36 +87,44 @@ lv_obj_t *makeInvisibleHitbox(lv_obj_t *parent, int x, int y, int w, int h, lv_e
   return box;
 }
 
-// FROZEN primary navigation geometry -- physically validated. Identical
-// on every screen; do not tune per-screen.
-void addNavHitboxes(lv_obj_t *screen) {
-  makeInvisibleHitbox(screen, 106, 45, 37, 44, [](lv_event_t *) {
+// STANDARDIZED navigation geometry -- ONE identical header/nav across
+// HOME/STATUS/DIAG (wide-header normalization pass): stage assembly 255px
+// wide at x=32, banner y 40..156, rendered from the same source-art
+// transform on every screen (Home's full image and the shared
+// sunny-header-wide-320x160.png header). Hitboxes derived from
+// SunnyNavBar's measured percentages at that geometry, overlay-verified
+// 2026-08-16. Same physical tap locations everywhere -- muscle memory.
+struct NavHitboxRect {
+  int x, y, w, h;
+};
+constexpr NavHitboxRect NAV_HITBOXES[3] = {{69, 33, 61, 55}, {130, 33, 61, 55}, {191, 33, 61, 55}};
+
+void addNavHitboxes(lv_obj_t *screen, const NavHitboxRect rects[3]) {
+  makeInvisibleHitbox(screen, rects[0].x, rects[0].y, rects[0].w, rects[0].h, [](lv_event_t *) {
     logNavTouch("HOME");
     showHomeScreen();
   });
-  makeInvisibleHitbox(screen, 143, 45, 35, 44, [](lv_event_t *) {
+  makeInvisibleHitbox(screen, rects[1].x, rects[1].y, rects[1].w, rects[1].h, [](lv_event_t *) {
     logNavTouch("STATUS");
     showStatusScreen();
   });
-  makeInvisibleHitbox(screen, 178, 45, 36, 44, [](lv_event_t *) {
+  makeInvisibleHitbox(screen, rects[2].x, rects[2].y, rects[2].w, rects[2].h, [](lv_event_t *) {
     logNavTouch("DIAG");
     showDiagScreen();
   });
 }
 
-// ---- Active-nav indicator (Status/Diag screens only) ----
-// The shared header is cropped from the Home capture, whose baked-in art
-// shows HOME's neon underglow lit and the other two masked dark (the
-// approved SunnyNavBar mechanic: all-lit source art + dark masks over
-// unselected bars). On Status/Diag we cover the baked lit HOME bar with a
-// dark patch matching the masked-bar tone, and light the active item's
-// bar in its approved underglow color (pink for Home/Diag, cyan for
-// Status -- colors sampled from the approved captures). Bar rectangles
-// derived from SunnyNavBar's measured `bar` percentages through the same
-// master-scale transform as the hitboxes. Non-clickable: taps pass
-// through to the nav hitboxes.
-constexpr int NAV_BAR_Y = 86, NAV_BAR_W = 22, NAV_BAR_H = 3;
-constexpr int NAV_BAR_X_HOME = 114, NAV_BAR_X_STATUS = 149, NAV_BAR_X_DIAG = 186;
+// ---- Active-nav indicator (every screen) ----
+// The standardized header is rendered from the SOURCE banner art, whose
+// underglow bars are all lit; the approved SunnyNavBar mechanic dims the
+// unselected two with dark masks. Replicated here: mask the two inactive
+// bars dark (#332F31, sampled from the approved masked-bar tone) and let
+// the active item's own lit artwork show through. Bar rectangles from
+// SunnyNavBar's measured `bar` percentages at the 255px banner geometry
+// (banner rect x=32 y=40 w=255 h=116). Non-clickable: taps pass through
+// to the nav hitboxes.
+constexpr int NAV_BAR_Y = 94, NAV_BAR_W = 38, NAV_BAR_H = 5;
+constexpr int NAV_BAR_X[3] = {79, 140, 205};  // home, status, diag (banner rect x=0 y=0 w=320 h=145)
 
 void makeNavBarPatch(lv_obj_t *screen, int x, uint32_t color) {
   lv_obj_t *bar = lv_obj_create(screen);
@@ -121,21 +137,137 @@ void makeNavBarPatch(lv_obj_t *screen, int x, uint32_t color) {
   lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 }
 
-void addNavSelectionOverlay(lv_obj_t *screen, int activeBarX, uint32_t litColor) {
-  makeNavBarPatch(screen, NAV_BAR_X_HOME, 0x332F31);  // mask the baked-in lit HOME bar
-  makeNavBarPatch(screen, activeBarX, litColor);      // light the active item's bar
+void addNavSelectionOverlay(lv_obj_t *screen, int activeIndex) {
+  for (int i = 0; i < 3; i++) {
+    if (i == activeIndex) continue;
+    makeNavBarPatch(screen, NAV_BAR_X[i], 0x332F31);  // dim the inactive bars
+  }
 }
 
+// Sunny idle sprite placement -- derived from the approved layout
+// (SunnyCharacter's 133px contain-fit box, bottom-anchored so the pot
+// bottom lands at the measured y=209) and verified by compositing the
+// layers against the previously-approved baked render.
+constexpr int SUNNY_SPRITE_X = 74;
+constexpr int SUNNY_SPRITE_Y = 80;  // three-zone layout: saucer bottom at y=232, 3px above the safe line
+
+// ---- HOME lower-layout state (three-zone pass) ----
+lv_obj_t *statusReadout = nullptr;       // LEFT status pill -- dynamic, reports Sunny's state
+lv_obj_t *statusReadoutLabel = nullptr;
+
+// Mock state update: the status readout mirrors the tapped mode in the
+// approved badge colors. Replaced by the real animation state machine
+// when SD playback lands.
+void setMockState(const char *label, uint32_t bgColor, uint32_t textColor) {
+  if (!statusReadout) return;
+  lv_label_set_text(statusReadoutLabel, label);
+  lv_obj_set_style_bg_color(statusReadout, lv_color_hex(bgColor), 0);
+  lv_obj_set_style_text_color(statusReadoutLabel, lv_color_hex(textColor), 0);
+  lv_obj_center(statusReadoutLabel);
+}
+
+// Circular mode-button cluster (user-directed second pass): three compact
+// 44px circles in a triangle in the measured L-shaped free region --
+// apex (RAGE) in the tall gap between the DIAG sign and the right ribbon
+// (ribbon left edge measured x=255, art bottom row 142), bottom pair
+// below the ribbon. Clearances >=4px from ribbon, >=5px from Sunny's
+// petals/leaves (measured edges x202/x197), 6px from IDLE. HEAD/BANG is
+// the user-pre-approved two-line fallback; touch targets equal the
+// visible circles (expanding them would overlap neighbors).
+struct ModeButtonSpec {
+  const char *name;     // canonical name -- serial log + status readout
+  const char *display;  // label inside the circle (may be two-line)
+  uint32_t bg, text;
+  const lv_font_t *font;
+};
+const ModeButtonSpec MODE_SPECS[] = {
+    {"RAGE", "RAGE", 0x3B82F6, 0xFFFFFF, &lv_font_montserrat_10},
+    {"HEADBANG", "HEAD\nBANG", 0xE5534B, 0xFFFFFF, &lv_font_montserrat_10},
+    {"GYRATE", "GYRATE", 0xFFD447, COL_CHARCOAL, &lv_font_montserrat_10},
+    {"IDLE", "IDLE", COL_CHARCOAL, 0xFFFFFF, &lv_font_montserrat_10},
+};
+
+void modeButtonEvent(lv_event_t *e) {
+  const ModeButtonSpec *spec = static_cast<const ModeButtonSpec *>(lv_event_get_user_data(e));
+  logNavTouch(spec->name);
+  setMockState(spec->name, spec->bg, spec->text);
+}
+
+void makeModeCircle(int centerX, int centerY, int diameter, const ModeButtonSpec *spec) {
+  lv_obj_t *button = lv_button_create(homeScreen);
+  lv_obj_set_pos(button, centerX - diameter / 2, centerY - diameter / 2);
+  lv_obj_set_size(button, diameter, diameter);
+  lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(button, lv_color_hex(spec->bg), 0);
+  lv_obj_t *label = lv_label_create(button);
+  lv_label_set_text(label, spec->display);
+  lv_obj_set_style_text_color(label, lv_color_hex(spec->text), 0);
+  lv_obj_set_style_text_font(label, spec->font, 0);
+  lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_center(label);
+  lv_obj_add_event_cb(button, modeButtonEvent, LV_EVENT_CLICKED, const_cast<ModeButtonSpec *>(spec));
+  lv_obj_set_ext_click_area(button, 1);  // 38px visible -> 40px touch; +1 is the max before neighbors overlap
+}
+
+// HOME visual stack (user-approved layering, back to front):
+//   background -> header/stage -> active-bar overlay -> SUNNY -> nav hitboxes
+// Sunny deliberately renders IN FRONT of the stage artwork wherever they
+// overlap; the nav hitboxes stay the top input layer, so navigation works
+// even where Sunny visually covers it. Home now shares the exact same
+// sunny_header_image as Status/Diag -- one header asset everywhere -- and
+// every future SD-backed animation frame replaces only the sprite layer.
 void buildHomeScreen() {
   homeScreen = lv_obj_create(nullptr);
   lv_obj_remove_style_all(homeScreen);
   lv_obj_set_size(homeScreen, lv_pct(100), lv_pct(100));
 
-  lv_obj_t *img = lv_image_create(homeScreen);
-  lv_image_set_src(img, &sunny_home_image);
-  lv_obj_set_pos(img, 0, 0);  // 1:1, no scale/stretch/crop — image itself is NOT clickable
+  lv_obj_t *bg = lv_image_create(homeScreen);
+  lv_image_set_src(bg, &sunny_home_bg_image);
+  lv_obj_set_pos(bg, 0, 0);
 
-  addNavHitboxes(homeScreen);
+  lv_obj_t *header = lv_image_create(homeScreen);
+  lv_image_set_src(header, &sunny_header_image);
+  lv_obj_set_pos(header, 0, 0);
+
+  addNavSelectionOverlay(homeScreen, 0);  // HOME active -- patches sit on the header, under Sunny
+
+  lv_obj_t *sunny = lv_image_create(homeScreen);
+  lv_image_set_src(sunny, &sunny_idle_sprite);
+  lv_obj_set_pos(sunny, SUNNY_SPRITE_X, SUNNY_SPRITE_Y);
+
+  // ---- Three-zone lower layout (user-directed): LEFT status readout,
+  // CENTER Sunny, RIGHT animation controls. The tiny Rage/Headbang/Gyrate
+  // capsules on the pot artwork are untouched; the right-side buttons are
+  // their physically-usable functional duplicates, colored per the
+  // approved STATE_BADGE_COLORS language (rage=blue, headbang=danger,
+  // gyrate=yellow, idle=charcoal). Mock-local state only: taps log and
+  // update the status readout; real animation wiring comes with the SD
+  // playback work. Everything stays above the y=235 bottom safe line. ----
+
+  // LEFT: dynamic status display (reports state; not a button)
+  statusReadout = lv_obj_create(homeScreen);
+  lv_obj_remove_style_all(statusReadout);
+  lv_obj_set_pos(statusReadout, 8, 206);
+  lv_obj_set_size(statusReadout, 88, 24);  // widened so "HEADBANG" fits when displayed
+  lv_obj_set_style_bg_color(statusReadout, lv_color_hex(COL_CHARCOAL), 0);
+  lv_obj_set_style_bg_opa(statusReadout, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(statusReadout, 12, 0);
+  lv_obj_clear_flag(statusReadout, LV_OBJ_FLAG_CLICKABLE);
+  statusReadoutLabel = lv_label_create(statusReadout);
+  lv_label_set_text(statusReadoutLabel, "IDLE");
+  lv_obj_set_style_text_color(statusReadoutLabel, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_center(statusReadoutLabel);
+
+  // RIGHT: four-circle rhombus mode cluster (user-directed), fully
+  // beneath the ribbon (art bottom row 142): RAGE apex, HEADBANG/GYRATE
+  // sides, IDLE bottom. d=38, center spacing 40.8px, all measured gaps
+  // >=3px (ribbon 4px, Sunny 11px, screen edge 8px, safe line 3px).
+  makeModeCircle(260, 165, 38, &MODE_SPECS[0]);  // RAGE -- apex
+  makeModeCircle(227, 189, 38, &MODE_SPECS[1]);  // HEADBANG -- left
+  makeModeCircle(293, 189, 38, &MODE_SPECS[2]);  // GYRATE -- right
+  makeModeCircle(260, 213, 38, &MODE_SPECS[3]);  // IDLE -- bottom (mode select, distinct from the left status readout)
+
+  addNavHitboxes(homeScreen, NAV_HITBOXES);  // top input layer
 }
 
 // ---- Shared scaffold for Status/Diag: cream screen, the stage/nav header
@@ -163,7 +295,7 @@ lv_obj_t *buildStageScreen(lv_obj_t **contentOut) {
   lv_obj_set_scroll_dir(content, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_AUTO);
 
-  addNavHitboxes(screen);  // created after content: always on top, header region only
+  addNavHitboxes(screen, NAV_HITBOXES);  // standardized geometry; on top, header region only
   *contentOut = content;
   return screen;
 }
@@ -369,7 +501,7 @@ void buildStatusScreen() {
   makeHardwareRow(hardware, "INMP441 Mic", "Listening");
   makeHardwareRow(hardware, "MAX98357A Amp", "Amplifier ready");
 
-  addNavSelectionOverlay(statusScreen, NAV_BAR_X_STATUS, 0x84C0B2);  // cyan -- STATUS underglow
+  addNavSelectionOverlay(statusScreen, 1);  // STATUS active
 }
 
 // ---- DIAG: approved Display/background-picker content (SunnyUI Diag
@@ -385,7 +517,7 @@ void buildDiagScreen() {
   static const char *bgCaptions[3] = {"The classic cream.", "Easy on the eyes.", "Festival glow."};
   makeCardChoiceRow(display, &backgroundGroup, bgTitles, bgCaptions, 0);
 
-  addNavSelectionOverlay(diagScreen, NAV_BAR_X_DIAG, 0xD166A0);  // pink -- DIAG underglow
+  addNavSelectionOverlay(diagScreen, 2);  // DIAG active
 }
 
 void showHomeScreen() {
@@ -401,6 +533,138 @@ void showStatusScreen() {
 void showDiagScreen() {
   Serial.println(F("[SCREEN] DIAG"));
   lv_screen_load(diagScreen);
+}
+
+// ---- 60-second loading sequence ----
+// Timing/stages/progress keyframes ported VERBATIM from the approved
+// SunnyUI boot sequence (src/animations/sunnyBootSequence.js, SunnyUI
+// commit ed279a7): one continuous 60,000ms composition, one status
+// message at a time above a loading bar driven by an eased keyframe
+// table. The "Sunny by Do Better Design" logo is the loading screen's
+// dedicated foreground element and never appears during normal runtime.
+// No nav hitboxes exist on this screen, so touch cannot leave loading;
+// on completion it hands off to HOME and deletes itself.
+constexpr uint32_t BOOT_DURATION_MS = 60000;
+
+struct BootStage {
+  const char *text;
+  uint32_t from;
+};
+constexpr BootStage BOOT_STAGES[] = {
+    {"Booting.....", 0},
+    {"LEDS Initializing...", 5000},
+    {"Running Diag....", 14000},
+    {"Engaging Motor.....", 23000},
+    {"Testing Speaker.....", 33000},
+    {"Photosynthesizing...", 43000},
+    {"Complete", 57900},
+};
+constexpr int BOOT_STAGE_COUNT = sizeof(BOOT_STAGES) / sizeof(BOOT_STAGES[0]);
+
+enum class BootEase : uint8_t { Linear, InOutSine, OutSine, OutQuart, OutCubic };
+struct BootKey {
+  uint32_t t;
+  float pct;
+  BootEase ease;
+};
+constexpr BootKey BOOT_KEYS[] = {
+    {0, 0, BootEase::Linear},        {1000, 0, BootEase::Linear},
+    {5000, 8, BootEase::InOutSine},  {14000, 23, BootEase::OutQuart},
+    {16000, 28, BootEase::InOutSine},{16600, 28, BootEase::Linear},
+    {18600, 32, BootEase::InOutSine},{19200, 32, BootEase::Linear},
+    {21000, 35, BootEase::InOutSine},{21600, 35, BootEase::Linear},
+    {23000, 38, BootEase::InOutSine},{25000, 41, BootEase::InOutSine},
+    {32600, 55, BootEase::OutSine},  {33000, 55, BootEase::Linear},
+    {38000, 64, BootEase::InOutSine},{43000, 72, BootEase::InOutSine},
+    {52000, 90, BootEase::OutSine},  {53600, 94, BootEase::InOutSine},
+    {55000, 96, BootEase::InOutSine},{56200, 98, BootEase::InOutSine},
+    {57000, 98, BootEase::Linear},   {57900, 100, BootEase::OutCubic},
+};
+constexpr int BOOT_KEY_COUNT = sizeof(BOOT_KEYS) / sizeof(BOOT_KEYS[0]);
+
+float bootEase(BootEase ease, float t) {
+  switch (ease) {
+    case BootEase::InOutSine: return -(cosf(PI * t) - 1.0f) / 2.0f;
+    case BootEase::OutSine: return sinf((t * PI) / 2.0f);
+    case BootEase::OutQuart: return 1.0f - powf(1.0f - t, 4.0f);
+    case BootEase::OutCubic: return 1.0f - powf(1.0f - t, 3.0f);
+    default: return t;
+  }
+}
+
+float bootProgressAt(uint32_t ms) {
+  if (ms <= BOOT_KEYS[0].t) return BOOT_KEYS[0].pct;
+  for (int i = 1; i < BOOT_KEY_COUNT; i++) {
+    if (ms <= BOOT_KEYS[i].t) {
+      const BootKey &a = BOOT_KEYS[i - 1], &b = BOOT_KEYS[i];
+      float p = (b.t == a.t) ? 1.0f : (float)(ms - a.t) / (float)(b.t - a.t);
+      if (p < 0) p = 0;
+      if (p > 1) p = 1;
+      return a.pct + (b.pct - a.pct) * bootEase(b.ease, p);
+    }
+  }
+  return 100.0f;
+}
+
+lv_obj_t *loadingScreen = nullptr;
+lv_obj_t *loadingLabel = nullptr;
+lv_obj_t *loadingBar = nullptr;
+uint32_t bootStartMs = 0;
+int bootStageIndex = -1;
+
+void bootTimerCallback(lv_timer_t *timer) {
+  uint32_t elapsed = millis() - bootStartMs;
+
+  int stage = 0;
+  for (int i = 0; i < BOOT_STAGE_COUNT; i++)
+    if (elapsed >= BOOT_STAGES[i].from) stage = i;
+  if (stage != bootStageIndex) {
+    bootStageIndex = stage;
+    lv_label_set_text(loadingLabel, BOOT_STAGES[stage].text);
+    lv_obj_align(loadingLabel, LV_ALIGN_TOP_MID, 0, 166);
+    Serial.printf("[BOOT] %s\n", BOOT_STAGES[stage].text);
+  }
+  lv_bar_set_value(loadingBar, (int)(bootProgressAt(elapsed) + 0.5f), LV_ANIM_OFF);
+
+  if (elapsed >= BOOT_DURATION_MS + 500) {
+    lv_timer_delete(timer);
+    Serial.println(F("[BOOT] loading complete -- handing off to HOME"));
+    showHomeScreen();
+    lv_obj_delete(loadingScreen);
+    loadingScreen = nullptr;
+    loadingLabel = nullptr;
+    loadingBar = nullptr;
+  }
+}
+
+void showLoadingScreen() {
+  loadingScreen = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(loadingScreen, lv_color_hex(0x000000), 0);  // dark-mode loading (user-approved): black bg, white text
+  lv_obj_set_style_bg_opa(loadingScreen, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(loadingScreen, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *logo = lv_image_create(loadingScreen);
+  lv_image_set_src(logo, &sunny_loading_logo);
+  lv_obj_set_pos(logo, 30, 24);  // 260x87, top-center -- the branding moment
+
+  loadingLabel = lv_label_create(loadingScreen);
+  lv_label_set_text(loadingLabel, BOOT_STAGES[0].text);
+  lv_obj_set_style_text_color(loadingLabel, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_align(loadingLabel, LV_ALIGN_TOP_MID, 0, 166);
+
+  loadingBar = lv_bar_create(loadingScreen);
+  lv_obj_set_size(loadingBar, 240, 10);
+  lv_obj_set_pos(loadingBar, 40, 196);
+  lv_bar_set_range(loadingBar, 0, 100);
+  lv_bar_set_value(loadingBar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(loadingBar, lv_color_hex(0x333333), LV_PART_MAIN);  // track readable on black
+  lv_obj_set_style_bg_color(loadingBar, lv_color_hex(COL_SUNFLOWER), LV_PART_INDICATOR);
+
+  lv_screen_load(loadingScreen);
+  Serial.println(F("[SCREEN] LOADING (approved 60s boot sequence, logo showcase)"));
+  bootStartMs = millis();
+  bootStageIndex = -1;
+  lv_timer_create(bootTimerCallback, 100, nullptr);
 }
 }  // namespace
 
@@ -450,11 +714,12 @@ void setup() {
 #if TOUCH_VALIDATION_BOOT
   showScreen(SunnyUIScreen::TOUCH_VALIDATION);  // explicit dev boot mode -- see flag at top of file
 #else
-  // TEMPORARY V1.2.3 three-screen build -- see block at top of file.
+  // TEMPORARY V1.2.3 build -- see block at top of file. Startup flow:
+  // LOADING (60s approved boot sequence, logo showcase) -> HOME.
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();
-  showHomeScreen();
+  showLoadingScreen();
 #endif
 
   printDisplayManagerStatus();

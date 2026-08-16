@@ -89,6 +89,8 @@
 /*====================
    FONTS -- one default size, enough for status text/buttons
  *====================*/
+#define LV_FONT_MONTSERRAT_10 1  // V1.2.3: compact circular mode buttons (GYRATE label)
+#define LV_FONT_MONTSERRAT_12 1  // V1.2.3: compact circular mode buttons (RAGE, HEAD/BANG)
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_14
 

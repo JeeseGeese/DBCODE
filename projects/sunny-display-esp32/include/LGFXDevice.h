@@ -25,7 +25,14 @@ class SunnyLGFX : public lgfx::LGFX_Device {
     // --- SPI bus for the ILI9341 panel ---
     {
       auto cfg = _bus_instance.config();
-      cfg.spi_host = VSPI_HOST;
+      // V1.2.3 SPI reallocation (user-approved controlled test): HSPI (was
+      // VSPI). The panel's pins (SCLK 14 / MOSI 13 / MISO 12) are HSPI's
+      // native IOMUX pins; moving the panel here frees VSPI for the
+      // microSD slot, whose pins (18/19/23/5) are VSPI's native pins. Same
+      // physical pins, same 40MHz, same rotation -- only the internal SPI
+      // peripheral assignment changed (see SDManager.h). Rollback: restore
+      // this file from git checkpoint 0f7ce33.
+      cfg.spi_host = HSPI_HOST;
       cfg.spi_mode = 0;
       cfg.freq_write = 40000000;  // 40MHz -- standard, well-proven rate for ILI9341 over short on-board traces
       cfg.freq_read = 16000000;
@@ -83,8 +90,15 @@ class SunnyLGFX : public lgfx::LGFX_Device {
       cfg.pin_int = TOUCH_PIN_IRQ;
       cfg.bus_shared = false;
       cfg.offset_rotation = 0;
-      cfg.spi_host = HSPI_HOST;  // separate hardware SPI peripheral from the panel's VSPI
-      cfg.freq = 1000000;        // XPT2046 is a slow ADC part -- 1MHz is the conventional safe rate
+      // V1.2.3 SPI reallocation (user-approved controlled test): software
+      // SPI (was HSPI). The ESP32 classic has only two general-purpose SPI
+      // hosts, now used by the panel (HSPI) and the microSD (VSPI). The
+      // XPT2046 is a slow 1MHz-class ADC polled every ~30ms; LovyanGFX's
+      // bit-banged mode on the same pins is established CYD-family
+      // practice. Same pins, same 1MHz target, same raw ADC values --
+      // calibration constants are unaffected. Rollback: git 0f7ce33.
+      cfg.spi_host = -1;   // -1 = LovyanGFX software SPI on the pins below
+      cfg.freq = 1000000;  // XPT2046 is a slow ADC part -- 1MHz is the conventional safe rate
       cfg.pin_sclk = TOUCH_PIN_SCLK;
       cfg.pin_mosi = TOUCH_PIN_MOSI;
       cfg.pin_miso = TOUCH_PIN_MISO;

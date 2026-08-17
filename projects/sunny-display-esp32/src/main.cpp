@@ -9,6 +9,9 @@
 #include <FS.h>
 #include <SD.h>
 #include "sunny_headbang_frames.h"
+#include "sunny_gyrate_frames.h"
+#include "sunny_rage_frames.h"
+#include "sunny_railrider_frames.h"
 #include "sunny_stage_cues.h"  // approved timing/offsets only -- frame PIXELS live on microSD
 
 // ---------------------------------------------------------------------------
@@ -77,11 +80,16 @@ void showDiagScreen();
 void applyTheme(int mode);         // 0=LIGHT 1=DARK 2=PARTY (defined below)
 void startIdleAnimation();
 void startHeadbangAnimation();
+void startGyrateAnimation();
+void startRageAnimation();
+void startRailRiderAnimation();
 void stopAnimations();
+void noteUserInteraction();        // resets the idle auto-cycle inactivity timer
 
 // Last-processed touch point, for the [TOUCH] log lines only — read from
 // LVGL's active indev, no TouchManager/calibration involvement.
 void logNavTouch(const char *name) {
+  noteUserInteraction();  // every nav/mode touch is "meaningful interaction" for the auto-cycle
   lv_point_t p = {-1, -1};
   lv_indev_t *indev = lv_indev_active();
   if (indev) lv_indev_get_point(indev, &p);
@@ -166,10 +174,11 @@ constexpr int SUNNY_SPRITE_Y = 80;  // three-zone layout: saucer bottom at y=232
 lv_obj_t *statusReadout = nullptr;       // LEFT status pill -- dynamic, reports Sunny's state
 lv_obj_t *statusReadoutLabel = nullptr;
 
-// Mock state update: the status readout mirrors the tapped mode in the
-// approved badge colors. Replaced by the real animation state machine
-// when SD playback lands.
-void setMockState(const char *label, uint32_t bgColor, uint32_t textColor) {
+// Status readout update: the lower-left pill always reports Sunny's REAL
+// current state (IDLE/HEADBANG/RAGE/GYRATE/IDLIN') in the approved badge
+// colors -- set by the animation start functions themselves, never
+// speculatively, so a failed start can't leave a stale label displayed.
+void setStatusReadout(const char *label, uint32_t bgColor, uint32_t textColor) {
   if (!statusReadout) return;
   lv_label_set_text(statusReadoutLabel, label);
   lv_obj_set_style_bg_color(statusReadout, lv_color_hex(bgColor), 0);
@@ -198,13 +207,19 @@ const ModeButtonSpec MODE_SPECS[] = {
     {"IDLE", "IDLE", COL_CHARCOAL, 0xFFFFFF, &lv_font_montserrat_10},
 };
 
+// Manual mode selection -- ported from useSunnyIdleAutoCycle's setUserState:
+// manual input always wins; picking IDLE re-arms the fresh 30s sway timer,
+// picking any animation shows it with NO further auto behavior until IDLE
+// is pressed again. The start functions own the status readout.
+bool manualAnimHold = false;  // true after a manual non-idle pick (auto-cycle stays off)
+
 void modeButtonEvent(lv_event_t *e) {
   const ModeButtonSpec *spec = static_cast<const ModeButtonSpec *>(lv_event_get_user_data(e));
   logNavTouch(spec->name);
-  setMockState(spec->name, spec->bg, spec->text);
-  if (strcmp(spec->name, "IDLE") == 0) startIdleAnimation();
-  else if (strcmp(spec->name, "HEADBANG") == 0) startHeadbangAnimation();
-  else Serial.printf("[ANIM] %s not loaded yet\n", spec->name);  // RAGE/GYRATE: state only, no fake playback
+  if (strcmp(spec->name, "IDLE") == 0) { manualAnimHold = false; startIdleAnimation(); }
+  else if (strcmp(spec->name, "HEADBANG") == 0) { manualAnimHold = true; startHeadbangAnimation(); }
+  else if (strcmp(spec->name, "GYRATE") == 0) { manualAnimHold = true; startGyrateAnimation(); }
+  else if (strcmp(spec->name, "RAGE") == 0) { manualAnimHold = true; startRageAnimation(); }
 }
 
 void makeModeCircle(int centerX, int centerY, int diameter, const ModeButtonSpec *spec) {
@@ -229,33 +244,48 @@ void makeModeCircle(int centerX, int centerY, int diameter, const ModeButtonSpec
   lv_obj_set_ext_click_area(button, 2);  // 30px visible -> 34px touch; center spacing 35px keeps targets non-overlapping
 }
 
-// ================= Sunny animation engine (V1.2.4) =================
+// ================= Sunny animation engine (V1.2.5) =================
 // sunnySprite is the ONE Sunny presentation layer (173x173 box, bottom at
 // y=237). IDLE = the approved idle: static hb01 pose + the approved
 // "sunnyNaturalIdle" wobble (2.8s loop, +/-3px translateY, +/-0.6deg
 // rotation about 50%/88%) as LVGL transforms -- this IS the approved
-// idle per sunnyAnimations.js; it needs no frames. HEADBANG = the
-// approved 27-frame poses27-clean sequence streamed per-frame from the
-// microSD (SD-first rule); timing/registration in
-// sunny_headbang_frames.h, pixels at /sunny/animations/headbang/.
-enum class SunnyAnimState { IDLE, HEADBANG };
+// idle per sunnyAnimations.js; it needs no frames.
+// Every other mode streams SD-resident frames through the SAME clock-
+// driven engine the physically-approved Headbang established (authored
+// wall-clock authoritative, stale states skipped, dual-core prefetch,
+// synchronous fallback, static-Sunny failure fallback):
+//   HEADBANG  27 RGB565A8 poses,   /sunny/animations/headbang/  (approved)
+//   GYRATE    40 I8 baked samples, /sunny/animations/gyrate/    (2.35s warped loop)
+//   RAGE      24 RGB565A8 cells,   /sunny/animations/rage/      (runtime energy
+//             overlay + five-step speed ramp via LVGL transform, sunny_rage_frames.h)
+//   RAILRIDER 19+24 I8 frames,     /sunny/animations/rail_rider/ (spin transform
+//             intro at 45ms samples, wave loop at authored 14fps) -- status "IDLIN'"
+enum class SunnyAnimState { IDLE, HEADBANG, GYRATE, RAGE, RAILRIDER };
 SunnyAnimState currentAnimState = SunnyAnimState::IDLE;
-lv_timer_t *headbangTimer = nullptr;
+lv_timer_t *animTimer = nullptr;
 int hbFrame = 0, hbRep = 0, hbRepTarget = 0;
 uint32_t hbLoadSumMs = 0, hbLoadMaxMs = 0, hbLoadCount = 0;
 uint32_t hbReadSumMs = 0;  // SD-read portion of the frame time (profiling)
 uint32_t animHeapMin = 0xFFFFFFFF;
+int animLoopsDone = 0;         // completed loops of the CURRENT animation (auto-cycle boundary counter)
+bool railIntroPhase = false;   // RAILRIDER: spin-transform schedule active (before the wave loop)
+int rageStep = 0, rageCycleInStep = 0;  // approved five-step speed ramp position
 constexpr int SUNNY_BOX_X = 74, SUNNY_BOX_TOP = 64;  // 173x173 box; bottom = 237
 
 void idleWobbleY(void *obj, int32_t v) { lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(obj), v, 0); }
 void idleWobbleRot(void *obj, int32_t v) { lv_image_set_rotation(static_cast<lv_obj_t *>(obj), v); }
 
+volatile uint32_t prefetchGen = 0;  // bumped on every animation/frame-target change; stale results are ignored
+
 void stopAnimations() {
   if (!sunnySprite) return;
+  prefetchGen++;  // invalidate any in-flight prefetch so a late frame from the prior animation can't display
   lv_anim_delete(sunnySprite, nullptr);
-  if (headbangTimer) { lv_timer_delete(headbangTimer); headbangTimer = nullptr; }
+  if (animTimer) { lv_timer_delete(animTimer); animTimer = nullptr; }
   lv_obj_set_style_translate_y(sunnySprite, 0, 0);
   lv_image_set_rotation(sunnySprite, 0);
+  lv_image_set_scale_x(sunnySprite, 256);  // clear any RAGE runtime transform
+  lv_image_set_scale_y(sunnySprite, 256);
   lv_image_set_src(sunnySprite, &sunny_idle_sprite);  // static fallback pose
   lv_obj_set_pos(sunnySprite, SUNNY_SPRITE_X, SUNNY_SPRITE_Y);
 }
@@ -263,6 +293,8 @@ void stopAnimations() {
 void startIdleAnimation() {
   stopAnimations();
   currentAnimState = SunnyAnimState::IDLE;
+  noteUserInteraction();  // entering idle re-arms the fresh 30s sway window
+  setStatusReadout("IDLE", COL_CHARCOAL, 0xFFFFFF);
   lv_image_set_pivot(sunnySprite, 87, 138);  // 50% x, 88% y of the 173x157 idle sprite
   lv_anim_t a;
   lv_anim_init(&a);
@@ -325,7 +357,16 @@ int displayedPos = -1, prefetchPos = -1;
 int clockPercent = 100;  // SFX TEMPO 100|95|90 for physical comparison
 uint32_t statRendered = 0, statSkipped = 0, statRenderSumMs = 0, statRenderMaxMs = 0;
 
+// The ACTIVE frame table -- which approved animation the shared engine is
+// streaming. Every animation reuses the same schedule/prefetch machinery
+// the physically-approved Headbang established.
+const SunnyAnimFrame *animTable = HEADBANG_FRAMES;
+int animTableCount = HEADBANG_FRAME_COUNT;
+volatile uint32_t prefetchGenDone = 0;  // generation the core-0 task last completed
+
 void buildHeadbangCycle() {
+  animTable = HEADBANG_FRAMES;
+  animTableCount = HEADBANG_FRAME_COUNT;
   int reps = random(HEADBANG_REPEAT_MIN, HEADBANG_REPEAT_MAX + 1);
   schedCount = 0;
   uint32_t t = 0;
@@ -342,9 +383,43 @@ void buildHeadbangCycle() {
   cycleTotalMs = t;
 }
 
-int readFrameIntoBuffer(int index, uint8_t *buf, size_t cap, size_t *outSize) {
-  const SunnyAnimFrame &f = HEADBANG_FRAMES[index];
-  File file = SD.open(f.path + 2);  // strip LVGL's "S:" prefix for the VFS path
+// Straight run of a whole frame table at its authored holds (GYRATE's 40
+// baked samples, RAILRIDER's intro and wave tables).
+void buildTableCycle(const SunnyAnimFrame *table, int count) {
+  animTable = table;
+  animTableCount = count;
+  schedCount = 0;
+  uint32_t t = 0;
+  for (int f = 0; f < count; f++) {
+    schedFrame[schedCount] = f;
+    schedStart[schedCount] = t;
+    t += table[f].holdMs;
+    schedCount++;
+  }
+  cycleTotalMs = t;
+}
+
+// RAGE: authored per-frame DURs divided by the current ramp speed -- the
+// reference advances its frame clock at (speed/100)x, which is exactly a
+// schedule whose holds are DUR*100/speed. First pass after a fresh start
+// begins at RAGE_START_FRAME (approved anti-"stuck first frame" behavior).
+void buildRageCycle(int startFrame) {
+  animTable = RAGE_FRAMES;
+  animTableCount = RAGE_FRAME_COUNT;
+  int speed = RAGE_SPEED_STEPS[rageStep];
+  schedCount = 0;
+  uint32_t t = 0;
+  for (int f = startFrame; f < RAGE_FRAME_COUNT; f++) {
+    schedFrame[schedCount] = f;
+    schedStart[schedCount] = t;
+    t += (RAGE_FRAMES[f].holdMs * 100 + speed / 2) / speed;
+    schedCount++;
+  }
+  cycleTotalMs = t;
+}
+
+int readFrameFromPath(const char *vfsPath, uint8_t *buf, size_t cap, size_t *outSize) {
+  File file = SD.open(vfsPath);
   if (!file) return 0;
   size_t size = file.size();
   if (size < 12) { file.close(); return 0; }
@@ -355,37 +430,91 @@ int readFrameIntoBuffer(int index, uint8_t *buf, size_t cap, size_t *outSize) {
   return got == size ? 1 : 0;
 }
 
+int readFrameIntoBuffer(int index, uint8_t *buf, size_t cap, size_t *outSize) {
+  if (index < 0 || index >= animTableCount) return 0;  // never index past the active table
+  return readFrameFromPath(animTable[index].path + 2, buf, cap, outSize);  // +2 strips LVGL's "S:" prefix
+}
+
+// The core-0 task reads ONLY this main-core snapshot of the requested frame
+// path -- it never touches animTable/schedFrame itself, so an animation
+// switch on core 1 can't race it into a stale table or index (a mid-switch
+// overwrite at worst yields a torn-but-terminated path string whose open()
+// fails, which the generation check below then discards).
+char prefetchPath[72] = "";
+
 void sdPrefetchTask(void *) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    uint32_t gen = prefetchGen;  // the request generation this read serves
     size_t size = 0;
-    int r = readFrameIntoBuffer(prefetchFrameIndex, hbBufPrefetch, hbPrefetchCap, &size);
+    int r = readFrameFromPath(prefetchPath, hbBufPrefetch, hbPrefetchCap, &size);
     prefetchBytes = size;
     prefetchTooBig = (r == -1);
     prefetchOk = (r == 1);
+    prefetchGenDone = gen;
     prefetchReady = true;
   }
 }
 
 void kickPrefetchPos(int pos) {
   if (pos >= schedCount) pos = schedCount - 1;
+  prefetchGen++;  // any older in-flight read becomes stale
   prefetchPos = pos;
   prefetchFrameIndex = schedFrame[pos];
+  snprintf(prefetchPath, sizeof(prefetchPath), "%s", animTable[prefetchFrameIndex].path + 2);
   prefetchReady = false;
   if (sdPrefetchTaskHandle && hbBufPrefetch) xTaskNotifyGive(sdPrefetchTaskHandle);
-  else { prefetchReady = true; prefetchOk = false; prefetchTooBig = true; }  // no prefetch buffer: sync path
+  else { prefetchGenDone = prefetchGen; prefetchReady = true; prefetchOk = false; prefetchTooBig = true; }  // no prefetch buffer: sync path
 }
 
-void useDisplayBuffer() {  // build the LVGL descriptor from hbBufDisplay
+void useDisplayBuffer() {  // build the LVGL descriptor from hbBufDisplay (.bin header is authoritative)
   uint16_t w = hbBufDisplay[4] | (hbBufDisplay[5] << 8);
   uint16_t h = hbBufDisplay[6] | (hbBufDisplay[7] << 8);
+  uint8_t cf = hbBufDisplay[1];
   hbFrameDsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-  hbFrameDsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
   hbFrameDsc.header.w = w;
   hbFrameDsc.header.h = h;
-  hbFrameDsc.header.stride = w * 2;
-  hbFrameDsc.data_size = (uint32_t)w * h * 3;
+  if (cf == 0x07) {  // I8 shared-palette (GYRATE / RAIL RIDER): 1KB BGRA palette + indices
+    hbFrameDsc.header.cf = LV_COLOR_FORMAT_I8;
+    hbFrameDsc.header.stride = w;
+    hbFrameDsc.data_size = 1024 + (uint32_t)w * h;
+  } else {           // RGB565A8 (HEADBANG / RAGE)
+    hbFrameDsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    hbFrameDsc.header.stride = w * 2;
+    hbFrameDsc.data_size = (uint32_t)w * h * 3;
+  }
   hbFrameDsc.data = hbBufDisplay + 12;
+}
+
+// ---- Idle auto-cycle (ported from SunnyUI useSunnyIdleAutoCycle) ----
+// 30s untouched Idle -> Rail Rider transform ("IDLIN'") -> ~30s more ->
+// indefinite Rage -> Headbang -> Gyrate -> Rail Rider cycling, each state
+// held for a random 2-10 of ITS OWN complete loops. Per user direction the
+// auto-cycle only ever switches at CLEAN LOOP BOUNDARIES (the reference's
+// wall-clock timers are re-expressed as loop counts, using the same 2-10
+// randomization) -- an animation is never cut mid-loop. Manual input wins.
+enum class AutoPhase { SWAY, INTRO, CYCLE };
+AutoPhase autoPhase = AutoPhase::SWAY;
+uint32_t swayStartMs = 0;    // last "meaningful interaction" (or idle entry)
+uint32_t introStartMs = 0;   // Rail Rider intro phase start
+int autoCycleIndex = 0;
+int autoLoopTarget = 0;
+constexpr uint32_t AUTO_IDLE_SWAY_MS = 30000;        // IDLE_SWAY_SECONDS
+constexpr uint32_t AUTO_RAIL_INTRO_MS = 30000;       // RAIL_RIDER_INTRO_SECONDS
+constexpr SunnyAnimState AUTO_CYCLE_ORDER[4] = {SunnyAnimState::RAGE, SunnyAnimState::HEADBANG,
+                                                SunnyAnimState::GYRATE, SunnyAnimState::RAILRIDER};
+bool autoCycleEngaged() { return autoPhase == AutoPhase::INTRO || autoPhase == AutoPhase::CYCLE; }
+
+void startAutoCycleState(SunnyAnimState next) {
+  autoLoopTarget = random(2, 11);  // approved 2-10 complete loops
+  const char *names[] = {"IDLE", "HEADBANG", "GYRATE", "RAGE", "RAILRIDER"};
+  Serial.printf("[AUTO] -> %s for %d loops\n", names[(int)next], autoLoopTarget);
+  switch (next) {
+    case SunnyAnimState::RAGE: startRageAnimation(); break;
+    case SunnyAnimState::HEADBANG: startHeadbangAnimation(); break;
+    case SunnyAnimState::GYRATE: startGyrateAnimation(); break;
+    default: startRailRiderAnimation(); break;
+  }
 }
 
 // approved sequence advance (wind-up 0..5, repeat window 6..20 x N, settle 21..26)
@@ -399,19 +528,98 @@ int advanceHeadbangIndex(int current) {
   return current + 1;
 }
 
-void headbangTick(lv_timer_t *timer) {
+// RAGE runtime motion overlay -- the reference's energy-driven bob/rotate/
+// squash, computed live so the intra-frame interpolation and speed-ramp
+// intensity stay exact (LVGL image transform about the 50%/88% pivot; the
+// same mechanism as the approved idle wobble).
+void applyRageTransform(uint32_t elapsed) {
+  if (displayedPos < 0) return;
+  int pos = displayedPos;
+  int i = schedFrame[pos];
+  uint32_t start = schedStart[pos];
+  uint32_t end = pos + 1 < schedCount ? schedStart[pos + 1] : cycleTotalMs;
+  float p = end > start ? (float)(elapsed - start) / (float)(end - start) : 1.0f;
+  if (p < 0) p = 0;
+  if (p > 1) p = 1;
+  float e0 = RAGE_ENERGY100[i] / 100.0f, e1 = RAGE_ENERGY100[(i + 1) % RAGE_FRAME_COUNT] / 100.0f;
+  float eMix = e0 + (e1 - e0) * p;
+  int speed = RAGE_SPEED_STEPS[rageStep];
+  float intensity = 0.45f + 0.55f * (float)(speed - RAGE_MIN_SPEED) / (float)(RAGE_MAX_SPEED - RAGE_MIN_SPEED);
+  float s = sinf(p * PI);
+  float dir = (i % 2 == 0) ? 1.0f : -1.0f;
+  float bob = -s * (1.2f + eMix * 4.6f) * intensity * RAGE_MOTION_SCALE;
+  float rot = dir * s * eMix * 1.8f * intensity;
+  float sq = 1.0f + s * eMix * 0.024f * intensity;
+  lv_obj_set_style_translate_y(sunnySprite, (int32_t)lroundf(bob), 0);
+  lv_image_set_rotation(sunnySprite, (int32_t)lroundf(rot * 10.0f));
+  lv_image_set_scale_x(sunnySprite, (int32_t)lroundf((2.0f - sq) * 256.0f));
+  lv_image_set_scale_y(sunnySprite, (int32_t)lroundf(sq * 256.0f));
+}
+
+// One approved loop just completed -- rebuild the next cycle's schedule, or
+// hand control to the auto-cycle at this clean boundary. Returns false if
+// the animation was switched (the caller's timer is already gone).
+bool advanceAnimationCycle() {
+  switch (currentAnimState) {
+    case SunnyAnimState::RAILRIDER:
+      if (railIntroPhase) {  // spin transform done -> wave loop (not a loop boundary)
+        railIntroPhase = false;
+        buildTableCycle(RAILRIDER_WAVE_FRAMES, RAILRIDER_WAVE_COUNT);
+        return true;
+      }
+      animLoopsDone++;
+      break;
+    case SunnyAnimState::RAGE:
+      animLoopsDone++;
+      if (++rageCycleInStep >= RAGE_CYCLES_PER_STEP) {  // approved ramp: 2 full sheet passes per speed step
+        rageCycleInStep = 0;
+        rageStep = (rageStep + 1) % RAGE_SPEED_STEP_COUNT;
+      }
+      break;
+    default:
+      animLoopsDone++;
+      break;
+  }
+
+  if (autoCycleEngaged()) {
+    if (autoPhase == AutoPhase::INTRO && currentAnimState == SunnyAnimState::RAILRIDER &&
+        millis() - introStartMs >= AUTO_RAIL_INTRO_MS) {
+      autoPhase = AutoPhase::CYCLE;
+      autoCycleIndex = 0;
+      startAutoCycleState(AUTO_CYCLE_ORDER[autoCycleIndex]);
+      return false;
+    }
+    if (autoPhase == AutoPhase::CYCLE && animLoopsDone >= autoLoopTarget) {
+      autoCycleIndex = (autoCycleIndex + 1) % 4;
+      startAutoCycleState(AUTO_CYCLE_ORDER[autoCycleIndex]);
+      return false;
+    }
+  }
+
+  switch (currentAnimState) {  // next loop of the same animation
+    case SunnyAnimState::HEADBANG: buildHeadbangCycle(); break;
+    case SunnyAnimState::GYRATE: buildTableCycle(GYRATE_FRAMES, GYRATE_FRAME_COUNT); break;
+    case SunnyAnimState::RAGE: buildRageCycle(0); break;
+    default: buildTableCycle(RAILRIDER_WAVE_FRAMES, RAILRIDER_WAVE_COUNT); break;
+  }
+  return true;
+}
+
+void animTick(lv_timer_t *timer) {
   (void)timer;
   uint32_t wall = millis() - cycleStartMs;
   uint32_t elapsed = (uint32_t)((uint64_t)wall * clockPercent / 100);
+  if (currentAnimState == SunnyAnimState::RAGE) applyRageTransform(elapsed);
   if (elapsed >= cycleTotalMs) {
-    Serial.printf("[ANIM] HB cycle: target %lums actual %lums (%d%%), rendered %lu skipped %lu (%lu%%), render avg %lums max %lums, heap min %lu\n",
-                  (unsigned long)cycleTotalMs, (unsigned long)wall,
+    static const char *cycleNames[] = {"IDLE", "HB", "GYRATE", "RAGE", "RAIL"};
+    Serial.printf("[ANIM] %s cycle: target %lums actual %lums (%d%%), rendered %lu skipped %lu (%lu%%), render avg %lums max %lums, heap min %lu\n",
+                  cycleNames[(int)currentAnimState], (unsigned long)cycleTotalMs, (unsigned long)wall,
                   (int)(cycleTotalMs ? (100UL * cycleTotalMs) / wall : 0),
                   (unsigned long)statRendered, (unsigned long)statSkipped,
                   (unsigned long)(statRendered + statSkipped ? (100 * statSkipped) / (statRendered + statSkipped) : 0),
                   (unsigned long)(statRendered ? statRenderSumMs / statRendered : 0), (unsigned long)statRenderMaxMs,
                   (unsigned long)animHeapMin);
-    buildHeadbangCycle();
+    if (!advanceAnimationCycle()) return;  // switched to another animation at this boundary
     cycleStartMs = millis();
     displayedPos = -1;
     kickPrefetchPos(0);
@@ -421,7 +629,7 @@ void headbangTick(lv_timer_t *timer) {
   int desired = displayedPos < 0 ? 0 : displayedPos;
   while (desired + 1 < schedCount && schedStart[desired + 1] <= elapsed) desired++;
   if (desired == displayedPos) return;          // current pose still correct
-  if (!prefetchReady) return;                   // next frame still loading; hold current pose
+  if (!prefetchReady || prefetchGenDone != prefetchGen) return;  // next frame still loading (or stale); hold current pose
   if (prefetchPos < desired && (prefetchOk || prefetchTooBig)) {
     statSkipped += desired - prefetchPos;       // obsolete prefetch -- skip ahead to the clock
     kickPrefetchPos(desired);
@@ -444,11 +652,13 @@ void headbangTick(lv_timer_t *timer) {
     startIdleAnimation();
     return;
   }
-  const SunnyAnimFrame &f = HEADBANG_FRAMES[schedFrame[showPos]];
+  const SunnyAnimFrame &f = animTable[schedFrame[showPos]];
   useDisplayBuffer();
   lv_image_set_src(sunnySprite, nullptr);
   lv_image_set_src(sunnySprite, &hbFrameDsc);
   lv_obj_set_pos(sunnySprite, SUNNY_BOX_X + f.offX, SUNNY_BOX_TOP + f.offY);
+  if (currentAnimState == SunnyAnimState::RAGE)  // keep the runtime-motion pivot at 50%/88% of the BOX
+    lv_image_set_pivot(sunnySprite, RAGE_PIVOT_X - f.offX, RAGE_PIVOT_Y - f.offY);
   lv_refr_now(nullptr);
   uint32_t dt = millis() - t0;
   statRenderSumMs += dt;
@@ -461,33 +671,80 @@ void headbangTick(lv_timer_t *timer) {
   kickPrefetchPos(showPos + 1);
 }
 
-void startHeadbangAnimation() {
-  if (!sdFileExists("/sunny/animations/headbang/f01.bin")) {
-    Serial.println(F("[ANIM] ERROR headbang frames missing on SD"));
+// Shared start machinery for every SD-streamed animation: probe the frame
+// set, secure the buffers/prefetch task, reset stats, arm the clock-driven
+// timer. buildSchedule ran by the caller AFTER stopAnimations so the fresh
+// prefetch generation can't race a dying one.
+bool beginFrameAnimation(const char *probePath, const char *name, SunnyAnimState state) {
+  if (!sdFileExists(probePath)) {
+    Serial.printf("[ANIM] ERROR %s frames missing on SD\n", name);
     Serial.println(F("[ANIM] fallback to static Sunny"));
     startIdleAnimation();
-    return;
+    return false;
   }
   if (!hbBufDisplay) hbBufDisplay = static_cast<uint8_t *>(malloc(HB_BUF_DISPLAY_SIZE));
   if (!hbBufDisplay) {
     Serial.println(F("[ANIM] ERROR frame buffer allocation failed"));
     Serial.println(F("[ANIM] fallback to static Sunny"));
     startIdleAnimation();
-    return;
+    return false;
   }
   if (!sdPrefetchTaskHandle && hbBufPrefetch)
     xTaskCreatePinnedToCore(sdPrefetchTask, "sdPrefetch", 4096, nullptr, 1, &sdPrefetchTaskHandle, 0);
   stopAnimations();
-  currentAnimState = SunnyAnimState::HEADBANG;
+  currentAnimState = state;
+  animLoopsDone = 0;
   statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = 0;
   animHeapMin = 0xFFFFFFFF;
-  buildHeadbangCycle();
+  return true;
+}
+
+void launchFrameAnimation(const char *name) {
   cycleStartMs = millis();
   displayedPos = -1;
-  Serial.printf("[ANIM] HEADBANG start (clock-driven at %d%%, cycle %lums, %d positions), heap before %lu\n",
-                clockPercent, (unsigned long)cycleTotalMs, schedCount, (unsigned long)esp_get_free_heap_size());
+  Serial.printf("[ANIM] %s start (clock-driven at %d%%, cycle %lums, %d positions), heap before %lu\n",
+                name, clockPercent, (unsigned long)cycleTotalMs, schedCount, (unsigned long)esp_get_free_heap_size());
   kickPrefetchPos(0);
-  headbangTimer = lv_timer_create(headbangTick, 10, nullptr);
+  animTimer = lv_timer_create(animTick, 10, nullptr);
+}
+
+void startHeadbangAnimation() {
+  if (!beginFrameAnimation("/sunny/animations/headbang/f01.bin", "HEADBANG", SunnyAnimState::HEADBANG)) return;
+  setStatusReadout("HEADBANG", 0xE5534B, 0xFFFFFF);
+  buildHeadbangCycle();
+  launchFrameAnimation("HEADBANG");
+}
+
+void startGyrateAnimation() {
+  if (!beginFrameAnimation("/sunny/animations/gyrate/g01.bin", "GYRATE", SunnyAnimState::GYRATE)) return;
+  setStatusReadout("GYRATE", 0xFFD447, COL_CHARCOAL);
+  buildTableCycle(GYRATE_FRAMES, GYRATE_FRAME_COUNT);
+  launchFrameAnimation("GYRATE");
+}
+
+void startRageAnimation() {
+  if (!beginFrameAnimation("/sunny/animations/rage/r01.bin", "RAGE", SunnyAnimState::RAGE)) return;
+  setStatusReadout("RAGE", 0x3B82F6, 0xFFFFFF);
+  rageStep = 0;
+  rageCycleInStep = 0;
+  buildRageCycle(RAGE_START_FRAME);  // approved fresh-mount behavior: skip the low-energy antic once
+  launchFrameAnimation("RAGE");
+}
+
+void startRailRiderAnimation() {
+  if (!beginFrameAnimation("/sunny/animations/rail_rider/i01.bin", "RAILRIDER", SunnyAnimState::RAILRIDER)) return;
+  setStatusReadout("IDLIN'", COL_CHARCOAL, 0xFFFFFF);  // approved label: never "IDLE" during Rail Rider
+  railIntroPhase = true;  // approved spin transform always precedes the wave loop
+  buildTableCycle(RAILRIDER_INTRO_FRAMES, RAILRIDER_INTRO_COUNT);
+  launchFrameAnimation("RAILRIDER");
+}
+
+void noteUserInteraction() {
+  swayStartMs = millis();
+  if (autoCycleEngaged()) {
+    autoPhase = AutoPhase::SWAY;  // manual input immediately exits the auto-cycle
+    Serial.println(F("[AUTO] manual interaction -- auto-cycle exited"));
+  }
 }
 
 // ================= Display theme (Diag Light/Dark/Party) =================
@@ -495,11 +752,33 @@ void startHeadbangAnimation() {
 // CANVAS changes; panels keep their light paper surfaces, and the stage/
 // Sunny artwork stays untouched (no recolored assets, no second Home
 // image -- Home just hides its baked light background in dark/party).
+struct CardChoiceGroup {
+  lv_obj_t *cards[3];
+  int selected;
+};
+CardChoiceGroup ledModeGroup = {};
+CardChoiceGroup backgroundGroup = {};  // Diag's Light/Dark/Party picker -- mirrors currentThemeMode
+
+void styleChoiceCard(lv_obj_t *card, bool active) {
+  lv_obj_set_style_border_color(card, lv_color_hex(active ? COL_SUNFLOWER : COL_CHARCOAL), 0);
+  lv_obj_set_style_border_opa(card, active ? LV_OPA_COVER : LV_OPA_10, 0);
+  lv_obj_set_style_border_width(card, 2, 0);
+  lv_obj_set_style_bg_color(card, lv_color_hex(active ? 0xFFF3CC : COL_PAPER), 0);
+}
+
+// currentThemeMode is the ONE authoritative theme state: the Diag picker's
+// highlighted card is always re-derived from it here, never tracked
+// separately -- so a DARK cold boot shows DARK selected, and the selection
+// stays synchronized however the theme is changed.
 int currentThemeMode = 0;
 void applyTheme(int mode) {
   currentThemeMode = mode;
   static const char *names[] = {"LIGHT", "DARK", "PARTY"};
   Serial.printf("[THEME] %s\n", names[mode]);
+  if (backgroundGroup.cards[0]) {
+    backgroundGroup.selected = mode;
+    for (int i = 0; i < 3; i++) styleChoiceCard(backgroundGroup.cards[i], i == mode);
+  }
   if (homeBgImage) {
     if (mode == 0) lv_obj_clear_flag(homeBgImage, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(homeBgImage, LV_OBJ_FLAG_HIDDEN);
@@ -655,6 +934,13 @@ bool prepareStagePowerOn() {
   lv_obj_add_flag(homeHeaderImage, LV_OBJ_FLAG_HIDDEN);  // no lit header until the full-power cue
   stageAnimImage = lv_image_create(homeScreen);
   lv_obj_set_pos(stageAnimImage, 0, 0);
+  // Z-ORDER FIX: a freshly-created child stacks ABOVE every earlier sibling,
+  // which put the 320x146 stage frame over Sunny's head (sprite rows y64-146).
+  // Slot it at the hidden runtime header's own layer position instead, so the
+  // stage animates exactly where the header lives -- behind the nav patches,
+  // behind the COMPLETE Sunny sprite, behind the controls -- and the
+  // full-power handoff swaps layers without Sunny ever changing.
+  lv_obj_move_to_index(stageAnimImage, (int32_t)lv_obj_get_index(homeHeaderImage) + 1);
   uint32_t t0 = millis();
   if (!loadStageState(STAGE_POWER_CUES[0].name)) {
     Serial.println(F("[STAGE] first frame load failed -- skipping to full power"));
@@ -680,6 +966,21 @@ void beginStagePowerOn() {
   Serial.println(F("[STAGE] power-on start"));
   stageStartMs = millis();
   lv_timer_create(stageTick, 10, nullptr);
+}
+
+// Auto-cycle inactivity watcher (500ms): only ever ACTS while Home is the
+// live screen after stage power-on; anywhere else it just keeps re-arming,
+// so returning to Home always starts a fresh 30s count (the reference
+// hook's `active` gate behaves the same way).
+void autoCycleTick(lv_timer_t *) {
+  if (!stagePowerOnDone || lv_screen_active() != homeScreen) { swayStartMs = millis(); return; }
+  if (autoPhase == AutoPhase::SWAY && !manualAnimHold && currentAnimState == SunnyAnimState::IDLE &&
+      millis() - swayStartMs >= AUTO_IDLE_SWAY_MS) {
+    autoPhase = AutoPhase::INTRO;
+    introStartMs = millis();
+    Serial.println(F("[AUTO] idle 30s -> Rail Rider transform (IDLIN')"));
+    startRailRiderAnimation();
+  }
 }
 
 // HOME visual stack (user-approved layering, back to front):
@@ -874,23 +1175,10 @@ void makeHardwareRow(lv_obj_t *panel, const char *name, const char *detail) {
   makeLabel(row, "READY", COL_GREEN);
 }
 
-// Three side-by-side selectable cards (LED Modes / background modes) with
-// mock-local selection state -- SunnyModeCard / SunnyBackgroundPicker.
-struct CardChoiceGroup;
-extern CardChoiceGroup backgroundGroup;  // Diag's Light/Dark/Party picker -- drives the real theme
-
-struct CardChoiceGroup {
-  lv_obj_t *cards[3];
-  int selected;
-};
-
-void styleChoiceCard(lv_obj_t *card, bool active) {
-  lv_obj_set_style_border_color(card, lv_color_hex(active ? COL_SUNFLOWER : COL_CHARCOAL), 0);
-  lv_obj_set_style_border_opa(card, active ? LV_OPA_COVER : LV_OPA_10, 0);
-  lv_obj_set_style_border_width(card, 2, 0);
-  lv_obj_set_style_bg_color(card, lv_color_hex(active ? 0xFFF3CC : COL_PAPER), 0);
-}
-
+// Three side-by-side selectable cards (LED Modes / background modes) --
+// SunnyModeCard / SunnyBackgroundPicker. The background group's SELECTION
+// STYLING is owned by applyTheme() (one authoritative theme state); the
+// row builder only wires the widgets.
 void makeCardChoiceRow(lv_obj_t *panel, CardChoiceGroup *group, const char *titles[3], const char *captions[3],
                        int selected) {
   group->selected = selected;
@@ -922,21 +1210,19 @@ void makeCardChoiceRow(lv_obj_t *panel, CardChoiceGroup *group, const char *titl
     lv_obj_add_event_cb(card, [](lv_event_t *e) {
       CardChoiceGroup *g = static_cast<CardChoiceGroup *>(lv_event_get_user_data(e));
       lv_obj_t *clicked = static_cast<lv_obj_t *>(lv_event_get_target(e));
-      for (int c = 0; c < 3; c++) {
-        bool active = (g->cards[c] == clicked);
-        if (active) g->selected = c;
-        styleChoiceCard(g->cards[c], active);
-      }
-      if (g == &backgroundGroup) {  // Diag background picker -> real theme switch
-        applyTheme(g->selected);
+      int idx = -1;
+      for (int c = 0; c < 3; c++)
+        if (g->cards[c] == clicked) idx = c;
+      if (idx < 0) return;
+      if (g == &backgroundGroup) {  // real theme switch; applyTheme owns the selection styling
+        applyTheme(idx);
         return;
       }
+      g->selected = idx;
+      for (int c = 0; c < 3; c++) styleChoiceCard(g->cards[c], c == idx);
     }, LV_EVENT_CLICKED, group);
   }
 }
-
-CardChoiceGroup ledModeGroup;
-CardChoiceGroup backgroundGroup;
 
 // ---- STATUS: first real touchscreen-specific screen. Approved content,
 // terminology, ordering and styling from SunnyUI's Status page
@@ -991,7 +1277,27 @@ void buildStatusScreen() {
 }
 
 // ---- DIAG: approved Display/background-picker content (SunnyUI Diag
-// page), same fixed nav geometry. Selection is mock-local. ----
+// page), same fixed nav geometry. Theme selection derives from the real
+// currentThemeMode (applyTheme owns it); brightness drives the REAL
+// backlight PWM on GPIO21 (session-only -- cold boot returns to the
+// approved default duty). ----
+constexpr int BRIGHTNESS_DEFAULT_DUTY = 200;  // physically-approved boot value (setup())
+lv_obj_t *brightnessValueLabel = nullptr;
+int lastLoggedBrightnessPct = -1;
+
+void applyBrightnessPercent(int pct, bool logIt) {
+  if (pct < 10) pct = 10;    // floor: never let the panel go unusably dark
+  if (pct > 100) pct = 100;
+  setBacklightBrightness((uint8_t)((pct * 255 + 50) / 100));
+  if (brightnessValueLabel) {
+    lv_label_set_text_fmt(brightnessValueLabel, "%d%%", pct);
+  }
+  if (logIt && pct != lastLoggedBrightnessPct) {
+    lastLoggedBrightnessPct = pct;
+    Serial.printf("[DISPLAY] brightness=%d%%\n", pct);
+  }
+}
+
 void buildDiagScreen() {
   lv_obj_t *content = nullptr;
   diagScreen = buildStageScreen(&content);
@@ -1001,7 +1307,38 @@ void buildDiagScreen() {
   makeLabel(display, "BACKGROUND", COL_MUTED);
   static const char *bgTitles[3] = {"Light", "Dark", "Party"};
   static const char *bgCaptions[3] = {"The classic cream.", "Easy on the eyes.", "Festival glow."};
-  makeCardChoiceRow(display, &backgroundGroup, bgTitles, bgCaptions, 0);
+  makeCardChoiceRow(display, &backgroundGroup, bgTitles, bgCaptions, currentThemeMode);
+
+  // --- Display Brightness: live backlight PWM control (10-100%), styled
+  // like the existing slider rows; the page already scrolls, so it sits
+  // beneath the background picker at full readable size. ---
+  makeLabel(display, "DISPLAY BRIGHTNESS", COL_MUTED);
+  lv_obj_t *row = lv_obj_create(display);
+  lv_obj_remove_style_all(row);
+  lv_obj_set_width(row, lv_pct(100));
+  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  makeLabel(row, "Display Brightness", COL_CHARCOAL);
+  int defaultPct = (BRIGHTNESS_DEFAULT_DUTY * 100 + 127) / 255;  // 200/255 -> 78%
+  brightnessValueLabel = makeLabel(row, "", COL_MUTED);
+  lv_label_set_text_fmt(brightnessValueLabel, "%d%%", defaultPct);
+
+  lv_obj_t *slider = lv_slider_create(display);
+  lv_obj_set_width(slider, lv_pct(96));
+  lv_obj_set_height(slider, 10);  // slightly taller than the mock rows: this one is really dragged
+  lv_slider_set_range(slider, 10, 100);
+  lv_slider_set_value(slider, defaultPct, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(slider, lv_color_hex(COL_SUNFLOWER), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(slider, lv_color_hex(COL_ORANGE), LV_PART_KNOB);
+  lv_obj_set_ext_click_area(slider, 8);  // resistive-finger forgiveness
+  lv_obj_add_event_cb(slider, [](lv_event_t *e) {  // live while dragging, no log spam
+    applyBrightnessPercent(lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e))), false);
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(slider, [](lv_event_t *e) {  // one serial line per settled value
+    applyBrightnessPercent(lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e))), true);
+  }, LV_EVENT_RELEASED, nullptr);
 
   addNavSelectionOverlay(diagScreen, 2);  // DIAG active
 }
@@ -1009,9 +1346,18 @@ void buildDiagScreen() {
 void showHomeScreen() {
   Serial.println(F("[SCREEN] HOME"));
   lv_screen_load(homeScreen);
-  if (stagePowerOnDone) {  // resume the active animation on return to Home
-    if (currentAnimState == SunnyAnimState::HEADBANG) startHeadbangAnimation();
-    else startIdleAnimation();
+  if (stagePowerOnDone) {  // resume the appropriate state on return to Home
+    if (manualAnimHold) {  // a manually-chosen animation survives navigation
+      switch (currentAnimState) {
+        case SunnyAnimState::HEADBANG: startHeadbangAnimation(); break;
+        case SunnyAnimState::GYRATE: startGyrateAnimation(); break;
+        case SunnyAnimState::RAGE: startRageAnimation(); break;
+        case SunnyAnimState::RAILRIDER: startRailRiderAnimation(); break;
+        default: startIdleAnimation(); break;
+      }
+    } else {  // idle/auto states restart from plain Idle + a fresh 30s count (reference active-gate)
+      startIdleAnimation();
+    }
   }
 }
 
@@ -1230,8 +1576,9 @@ void setup() {
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();
-  randomSeed(esp_random());  // headbang repeat-count randomness (approved 5-10 reps)
+  randomSeed(esp_random());  // headbang reps (5-10) + auto-cycle loop counts (2-10)
   applyTheme(1);             // DARK is the default boot theme (user-approved); Home's first frame is already dark
+  lv_timer_create(autoCycleTick, 500, nullptr);  // approved idle auto-cycle inactivity watcher
   showLoadingScreen();
 #endif
 
@@ -1251,8 +1598,20 @@ void loop() {
     String line = Serial.readStringUntil('\n');
     line.trim();
     if (line.length() > 0 && !handleSerialFileTransferLine(line)) {
-      if (line == "SFX ANIM HEADBANG") startHeadbangAnimation();
-      else if (line == "SFX ANIM IDLE") startIdleAnimation();
+      if (line.startsWith("SFX ANIM") && !stagePowerOnDone)
+        Serial.println(F("[ANIM] not ready (loading/stage power-on still running)"));
+      // dev triggers mirror the physical buttons exactly: exit any auto-cycle first
+      else if (line == "SFX ANIM HEADBANG") { noteUserInteraction(); manualAnimHold = true; startHeadbangAnimation(); }
+      else if (line == "SFX ANIM GYRATE") { noteUserInteraction(); manualAnimHold = true; startGyrateAnimation(); }
+      else if (line == "SFX ANIM RAGE") { noteUserInteraction(); manualAnimHold = true; startRageAnimation(); }
+      else if (line == "SFX ANIM RAILRIDER") { noteUserInteraction(); manualAnimHold = true; startRailRiderAnimation(); }
+      else if (line == "SFX ANIM IDLE") { manualAnimHold = false; startIdleAnimation(); }
+      else if (line == "SFX AUTO" && stagePowerOnDone) {  // dev shortcut: skip the 30s wait, engage the auto-cycle now
+        manualAnimHold = false;
+        if (currentAnimState != SunnyAnimState::IDLE) startIdleAnimation();
+        swayStartMs = millis() - AUTO_IDLE_SWAY_MS - 1;
+        Serial.println(F("[AUTO] dev fast-forward: sway timer expired"));
+      }
       else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu\n", (unsigned long)esp_get_free_heap_size());
       else if (line.startsWith("SFX LS ")) {
         File d = SD.open(line.substring(7).c_str());

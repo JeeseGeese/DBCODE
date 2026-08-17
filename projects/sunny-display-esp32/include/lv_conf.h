@@ -98,7 +98,10 @@
    OTHERS -- keep off unless a specific screen needs them
  *====================*/
 #define LV_USE_FS_STDIO 0
-#define LV_USE_FS_POSIX 0
+#define LV_USE_FS_POSIX 1
+#define LV_FS_POSIX_LETTER 'S'
+#define LV_FS_POSIX_PATH "/sd"
+#define LV_FS_POSIX_CACHE_SIZE 0
 #define LV_USE_FS_WIN32 0
 #define LV_USE_FS_FATFS 0
 #define LV_USE_PNG 0

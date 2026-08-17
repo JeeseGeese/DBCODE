@@ -27,8 +27,10 @@ bool initSDManager() {
   Serial.println(F("[SD] init (hardware VSPI: SCLK=18 MISO=19 MOSI=23 CS=5)"));
   sdSpi.begin(SD_PIN_SCLK, SD_PIN_MISO, SD_PIN_MOSI, SD_PIN_CS);
 
-  // Conservative-first mount: 10MHz, then 4MHz. No automatic formatting.
-  const uint32_t tryFrequencies[] = {10000000, 4000000};
+  // V1.2.4 performance experiment (user-approved, reversible): try 25MHz
+  // first for SD-backed animation bandwidth; the validated 10MHz and 4MHz
+  // remain as automatic fallbacks if the faster rate fails to mount.
+  const uint32_t tryFrequencies[] = {25000000, 10000000, 4000000};
   for (uint32_t freq : tryFrequencies) {
     if (SD.begin(SD_PIN_CS, sdSpi, freq)) {
       sdReady = true;
@@ -161,4 +163,35 @@ void runSDValidation() {
     }
     dir.close();
   }
+}
+
+bool sdFileExists(const char *path) { return sdReady && SD.exists(path); }
+
+bool handleSerialFileTransferLine(const String &line) {
+  if (!line.startsWith("SFX PUT ")) return false;  // not a transfer line
+  int lastSpace = line.lastIndexOf(' ');
+  String path = line.substring(8, lastSpace);
+  long size = line.substring(lastSpace + 1).toInt();
+  if (!sdReady || size <= 0 || size > 4L * 1024 * 1024) {
+    Serial.println(F("SFX ERR bad-request"));
+    return true;
+  }
+  // ensure parent directories exist
+  for (int i = 1; i < (int)path.length(); i++)
+    if (path[i] == '/') { String dir = path.substring(0, i); if (!SD.exists(dir)) SD.mkdir(dir); }
+  File out = SD.open(path, FILE_WRITE);
+  if (!out) { Serial.println(F("SFX ERR open-failed")); return true; }
+  Serial.println(F("SFX READY"));
+  static uint8_t buf[1024];
+  long received = 0;
+  uint32_t lastByteMs = millis();
+  while (received < size) {
+    int n = Serial.readBytes(buf, min((long)sizeof(buf), size - received));
+    if (n > 0) { out.write(buf, n); received += n; lastByteMs = millis(); }
+    else if (millis() - lastByteMs > 5000) break;  // stalled
+  }
+  out.close();
+  if (received == size) Serial.printf("SFX OK %ld\n", received);
+  else Serial.printf("SFX ERR short %ld/%ld\n", received, size);
+  return true;
 }

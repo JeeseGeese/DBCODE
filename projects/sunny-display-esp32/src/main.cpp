@@ -6,6 +6,9 @@
 #include "Screens.h"
 #include "TouchManager.h"
 #include "UIState.h"
+#include <FS.h>
+#include <SD.h>
+#include "sunny_headbang_frames.h"  // approved timing/offsets only -- frame PIXELS live on microSD
 
 // ---------------------------------------------------------------------------
 // TEMPORARY — V1.2.3 three-screen UI (2026-08-16, uncommitted).
@@ -63,10 +66,16 @@ constexpr int HEADER_H = 146;  // logo-free full-width header at top of screen; 
 lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
 lv_obj_t *diagScreen = nullptr;
+lv_obj_t *sunnySprite = nullptr;   // the ONE Sunny foreground layer -- idle sprite or SD frame
+lv_obj_t *homeBgImage = nullptr;   // Home's baked light-mode background (hidden in dark/party)
 
 void showHomeScreen();
 void showStatusScreen();
 void showDiagScreen();
+void applyTheme(int mode);         // 0=LIGHT 1=DARK 2=PARTY (defined below)
+void startIdleAnimation();
+void startHeadbangAnimation();
+void stopAnimations();
 
 // Last-processed touch point, for the [TOUCH] log lines only — read from
 // LVGL's active indev, no TouchManager/calibration involvement.
@@ -191,6 +200,9 @@ void modeButtonEvent(lv_event_t *e) {
   const ModeButtonSpec *spec = static_cast<const ModeButtonSpec *>(lv_event_get_user_data(e));
   logNavTouch(spec->name);
   setMockState(spec->name, spec->bg, spec->text);
+  if (strcmp(spec->name, "IDLE") == 0) startIdleAnimation();
+  else if (strcmp(spec->name, "HEADBANG") == 0) startHeadbangAnimation();
+  else Serial.printf("[ANIM] %s not loaded yet\n", spec->name);  // RAGE/GYRATE: state only, no fake playback
 }
 
 void makeModeCircle(int centerX, int centerY, int diameter, const ModeButtonSpec *spec) {
@@ -204,9 +216,396 @@ void makeModeCircle(int centerX, int centerY, int diameter, const ModeButtonSpec
   lv_obj_set_style_text_color(label, lv_color_hex(spec->text), 0);
   lv_obj_set_style_text_font(label, spec->font, 0);
   lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+  // montserrat_10 is the smallest compiled font; condense spacing so the
+  // labels sit as far inside the 30px circles as physically possible
+  lv_obj_set_style_text_letter_space(label, -1, 0);
+  lv_obj_set_style_text_line_space(label, -2, 0);
+  if (strcmp(spec->name, "GYRATE") == 0)  // user-approved: white label on the yellow circle
+    lv_obj_set_style_text_color(label, lv_color_hex(0xFFFFFF), 0);
   lv_obj_center(label);
   lv_obj_add_event_cb(button, modeButtonEvent, LV_EVENT_CLICKED, const_cast<ModeButtonSpec *>(spec));
-  lv_obj_set_ext_click_area(button, 1);  // 38px visible -> 40px touch; +1 is the max before neighbors overlap
+  lv_obj_set_ext_click_area(button, 2);  // 30px visible -> 34px touch; center spacing 35px keeps targets non-overlapping
+}
+
+// ================= Sunny animation engine (V1.2.4) =================
+// sunnySprite is the ONE Sunny presentation layer (173x173 box, bottom at
+// y=237). IDLE = the approved idle: static hb01 pose + the approved
+// "sunnyNaturalIdle" wobble (2.8s loop, +/-3px translateY, +/-0.6deg
+// rotation about 50%/88%) as LVGL transforms -- this IS the approved
+// idle per sunnyAnimations.js; it needs no frames. HEADBANG = the
+// approved 27-frame poses27-clean sequence streamed per-frame from the
+// microSD (SD-first rule); timing/registration in
+// sunny_headbang_frames.h, pixels at /sunny/animations/headbang/.
+enum class SunnyAnimState { IDLE, HEADBANG };
+SunnyAnimState currentAnimState = SunnyAnimState::IDLE;
+lv_timer_t *headbangTimer = nullptr;
+int hbFrame = 0, hbRep = 0, hbRepTarget = 0;
+uint32_t hbLoadSumMs = 0, hbLoadMaxMs = 0, hbLoadCount = 0;
+uint32_t hbReadSumMs = 0;  // SD-read portion of the frame time (profiling)
+uint32_t animHeapMin = 0xFFFFFFFF;
+constexpr int SUNNY_BOX_X = 74, SUNNY_BOX_TOP = 64;  // 173x173 box; bottom = 237
+
+void idleWobbleY(void *obj, int32_t v) { lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(obj), v, 0); }
+void idleWobbleRot(void *obj, int32_t v) { lv_image_set_rotation(static_cast<lv_obj_t *>(obj), v); }
+
+void stopAnimations() {
+  if (!sunnySprite) return;
+  lv_anim_delete(sunnySprite, nullptr);
+  if (headbangTimer) { lv_timer_delete(headbangTimer); headbangTimer = nullptr; }
+  lv_obj_set_style_translate_y(sunnySprite, 0, 0);
+  lv_image_set_rotation(sunnySprite, 0);
+  lv_image_set_src(sunnySprite, &sunny_idle_sprite);  // static fallback pose
+  lv_obj_set_pos(sunnySprite, SUNNY_SPRITE_X, SUNNY_SPRITE_Y);
+}
+
+void startIdleAnimation() {
+  stopAnimations();
+  currentAnimState = SunnyAnimState::IDLE;
+  lv_image_set_pivot(sunnySprite, 87, 138);  // 50% x, 88% y of the 173x157 idle sprite
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, sunnySprite);
+  lv_anim_set_exec_cb(&a, idleWobbleY);
+  lv_anim_set_values(&a, 0, -3);
+  lv_anim_set_duration(&a, 1400);
+  lv_anim_set_playback_duration(&a, 1400);
+  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+  lv_anim_start(&a);
+  lv_anim_t r;
+  lv_anim_init(&r);
+  lv_anim_set_var(&r, sunnySprite);
+  lv_anim_set_exec_cb(&r, idleWobbleRot);
+  lv_anim_set_values(&r, -6, 6);  // lv rotation is 0.1deg units -> +/-0.6deg
+  lv_anim_set_duration(&r, 1400);
+  lv_anim_set_playback_duration(&r, 1400);
+  lv_anim_set_repeat_count(&r, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&r, lv_anim_path_ease_in_out);
+  lv_anim_start(&r);
+  Serial.println(F("[ANIM] IDLE start"));
+}
+
+// Bulk frame loader: one SD read of the whole .bin into a heap buffer,
+// then LVGL renders from RAM. LVGL's own file-backed path reads frames
+// line-by-line through VFS/FAT (measured avg 311ms/frame); a single bulk
+// read is the difference between slideshow and animation.
+// Dual-core prefetch pipeline: while core 1 renders the current frame
+// and waits out its authored hold, a core-0 task reads the NEXT frame
+// from SD into the spare buffer -- the ~31ms SD read disappears from the
+// frame interval, so playback approaches the approved tempo without
+// touching a single authored hold value.
+// Fixed-role buffers sized to what ESP32 DRAM regions can actually
+// provide contiguously at boot: display 52KB (every frame fits), prefetch
+// staging 46KB (23 of 27 frames fit; the 4 oversized blur frames fall
+// back to a synchronous read). Prefetched data is memcpy'd to the display
+// buffer on swap (~2ms) -- far cheaper than the ~30ms SD read it hides.
+constexpr size_t HB_BUF_DISPLAY_SIZE = 51 * 1024;  // largest frame is 50,904B
+uint8_t *hbBufDisplay = nullptr, *hbBufPrefetch = nullptr;
+size_t hbPrefetchCap = 0;  // sized at boot from the actual largest free block
+volatile size_t prefetchBytes = 0;
+volatile bool prefetchTooBig = false;
+lv_image_dsc_t hbFrameDsc;
+TaskHandle_t sdPrefetchTaskHandle = nullptr;
+volatile int prefetchFrameIndex = -1;
+volatile bool prefetchReady = false;
+volatile bool prefetchOk = false;
+
+// ---- Clock-driven schedule (user-directed): the authored timeline is
+// authoritative; the display shows whichever pose the clock says should
+// be visible NOW, skipping intermediate poses only when the hardware
+// falls behind. All 27 frames stay on SD; nothing is pre-thinned. ----
+int schedFrame[172];
+uint32_t schedStart[172];
+int schedCount = 0;
+uint32_t cycleTotalMs = 0;
+uint32_t cycleStartMs = 0;
+int displayedPos = -1, prefetchPos = -1;
+int clockPercent = 100;  // SFX TEMPO 100|95|90 for physical comparison
+uint32_t statRendered = 0, statSkipped = 0, statRenderSumMs = 0, statRenderMaxMs = 0;
+
+void buildHeadbangCycle() {
+  int reps = random(HEADBANG_REPEAT_MIN, HEADBANG_REPEAT_MAX + 1);
+  schedCount = 0;
+  uint32_t t = 0;
+  auto push = [&](int f) {
+    schedFrame[schedCount] = f;
+    schedStart[schedCount] = t;
+    t += HEADBANG_FRAMES[f].holdMs;
+    schedCount++;
+  };
+  for (int f = 0; f <= 5; f++) push(f);
+  for (int r = 0; r < reps; r++)
+    for (int f = HEADBANG_REPEAT_FROM; f <= HEADBANG_REPEAT_UNTIL; f++) push(f);
+  for (int f = 21; f <= 26; f++) push(f);
+  cycleTotalMs = t;
+}
+
+int readFrameIntoBuffer(int index, uint8_t *buf, size_t cap, size_t *outSize) {
+  const SunnyAnimFrame &f = HEADBANG_FRAMES[index];
+  File file = SD.open(f.path + 2);  // strip LVGL's "S:" prefix for the VFS path
+  if (!file) return 0;
+  size_t size = file.size();
+  if (size < 12) { file.close(); return 0; }
+  if (size > cap) { file.close(); return -1; }  // too big for this buffer
+  size_t got = file.read(buf, size);
+  file.close();
+  if (outSize) *outSize = size;
+  return got == size ? 1 : 0;
+}
+
+void sdPrefetchTask(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    size_t size = 0;
+    int r = readFrameIntoBuffer(prefetchFrameIndex, hbBufPrefetch, hbPrefetchCap, &size);
+    prefetchBytes = size;
+    prefetchTooBig = (r == -1);
+    prefetchOk = (r == 1);
+    prefetchReady = true;
+  }
+}
+
+void kickPrefetchPos(int pos) {
+  if (pos >= schedCount) pos = schedCount - 1;
+  prefetchPos = pos;
+  prefetchFrameIndex = schedFrame[pos];
+  prefetchReady = false;
+  if (sdPrefetchTaskHandle && hbBufPrefetch) xTaskNotifyGive(sdPrefetchTaskHandle);
+  else { prefetchReady = true; prefetchOk = false; prefetchTooBig = true; }  // no prefetch buffer: sync path
+}
+
+void useDisplayBuffer() {  // build the LVGL descriptor from hbBufDisplay
+  uint16_t w = hbBufDisplay[4] | (hbBufDisplay[5] << 8);
+  uint16_t h = hbBufDisplay[6] | (hbBufDisplay[7] << 8);
+  hbFrameDsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+  hbFrameDsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+  hbFrameDsc.header.w = w;
+  hbFrameDsc.header.h = h;
+  hbFrameDsc.header.stride = w * 2;
+  hbFrameDsc.data_size = (uint32_t)w * h * 3;
+  hbFrameDsc.data = hbBufDisplay + 12;
+}
+
+// approved sequence advance (wind-up 0..5, repeat window 6..20 x N, settle 21..26)
+int advanceHeadbangIndex(int current) {
+  if (current == HEADBANG_REPEAT_UNTIL && hbRep < hbRepTarget) { hbRep++; return HEADBANG_REPEAT_FROM; }
+  if (current >= HEADBANG_FRAME_COUNT - 1) {
+    hbRep = 0;
+    hbRepTarget = random(HEADBANG_REPEAT_MIN, HEADBANG_REPEAT_MAX + 1);
+    return 0;
+  }
+  return current + 1;
+}
+
+void headbangTick(lv_timer_t *timer) {
+  (void)timer;
+  uint32_t wall = millis() - cycleStartMs;
+  uint32_t elapsed = (uint32_t)((uint64_t)wall * clockPercent / 100);
+  if (elapsed >= cycleTotalMs) {
+    Serial.printf("[ANIM] HB cycle: target %lums actual %lums (%d%%), rendered %lu skipped %lu (%lu%%), render avg %lums max %lums, heap min %lu\n",
+                  (unsigned long)cycleTotalMs, (unsigned long)wall,
+                  (int)(cycleTotalMs ? (100UL * cycleTotalMs) / wall : 0),
+                  (unsigned long)statRendered, (unsigned long)statSkipped,
+                  (unsigned long)(statRendered + statSkipped ? (100 * statSkipped) / (statRendered + statSkipped) : 0),
+                  (unsigned long)(statRendered ? statRenderSumMs / statRendered : 0), (unsigned long)statRenderMaxMs,
+                  (unsigned long)animHeapMin);
+    buildHeadbangCycle();
+    cycleStartMs = millis();
+    displayedPos = -1;
+    kickPrefetchPos(0);
+    return;
+  }
+  // which schedule position should be visible now?
+  int desired = displayedPos < 0 ? 0 : displayedPos;
+  while (desired + 1 < schedCount && schedStart[desired + 1] <= elapsed) desired++;
+  if (desired == displayedPos) return;          // current pose still correct
+  if (!prefetchReady) return;                   // next frame still loading; hold current pose
+  if (prefetchPos < desired && (prefetchOk || prefetchTooBig)) {
+    statSkipped += desired - prefetchPos;       // obsolete prefetch -- skip ahead to the clock
+    kickPrefetchPos(desired);
+    return;
+  }
+  int showPos = prefetchPos;
+  uint32_t t0 = millis();
+  if (prefetchOk) {
+    memcpy(hbBufDisplay, hbBufPrefetch, prefetchBytes);
+  } else if (prefetchTooBig) {
+    if (readFrameIntoBuffer(schedFrame[showPos], hbBufDisplay, HB_BUF_DISPLAY_SIZE, nullptr) != 1) {
+      Serial.println(F("[ANIM] ERROR frame read failed"));
+      Serial.println(F("[ANIM] fallback to static Sunny"));
+      startIdleAnimation();
+      return;
+    }
+  } else {
+    Serial.println(F("[ANIM] ERROR prefetched frame unavailable"));
+    Serial.println(F("[ANIM] fallback to static Sunny"));
+    startIdleAnimation();
+    return;
+  }
+  const SunnyAnimFrame &f = HEADBANG_FRAMES[schedFrame[showPos]];
+  useDisplayBuffer();
+  lv_image_set_src(sunnySprite, nullptr);
+  lv_image_set_src(sunnySprite, &hbFrameDsc);
+  lv_obj_set_pos(sunnySprite, SUNNY_BOX_X + f.offX, SUNNY_BOX_TOP + f.offY);
+  lv_refr_now(nullptr);
+  uint32_t dt = millis() - t0;
+  statRenderSumMs += dt;
+  statRendered++;
+  if (dt > statRenderMaxMs) statRenderMaxMs = dt;
+  if (displayedPos >= 0 && showPos > displayedPos + 1) statSkipped += showPos - displayedPos - 1;
+  displayedPos = showPos;
+  uint32_t heap = esp_get_free_heap_size();
+  if (heap < animHeapMin) animHeapMin = heap;
+  kickPrefetchPos(showPos + 1);
+}
+
+void startHeadbangAnimation() {
+  if (!sdFileExists("/sunny/animations/headbang/f01.bin")) {
+    Serial.println(F("[ANIM] ERROR headbang frames missing on SD"));
+    Serial.println(F("[ANIM] fallback to static Sunny"));
+    startIdleAnimation();
+    return;
+  }
+  if (!hbBufDisplay) hbBufDisplay = static_cast<uint8_t *>(malloc(HB_BUF_DISPLAY_SIZE));
+  if (!hbBufDisplay) {
+    Serial.println(F("[ANIM] ERROR frame buffer allocation failed"));
+    Serial.println(F("[ANIM] fallback to static Sunny"));
+    startIdleAnimation();
+    return;
+  }
+  if (!sdPrefetchTaskHandle && hbBufPrefetch)
+    xTaskCreatePinnedToCore(sdPrefetchTask, "sdPrefetch", 4096, nullptr, 1, &sdPrefetchTaskHandle, 0);
+  stopAnimations();
+  currentAnimState = SunnyAnimState::HEADBANG;
+  statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = 0;
+  animHeapMin = 0xFFFFFFFF;
+  buildHeadbangCycle();
+  cycleStartMs = millis();
+  displayedPos = -1;
+  Serial.printf("[ANIM] HEADBANG start (clock-driven at %d%%, cycle %lums, %d positions), heap before %lu\n",
+                clockPercent, (unsigned long)cycleTotalMs, schedCount, (unsigned long)esp_get_free_heap_size());
+  kickPrefetchPos(0);
+  headbangTimer = lv_timer_create(headbangTick, 10, nullptr);
+}
+
+// ================= Display theme (Diag Light/Dark/Party) =================
+// Faithful to the approved SunnyUI background-mode design: only the page
+// CANVAS changes; panels keep their light paper surfaces, and the stage/
+// Sunny artwork stays untouched (no recolored assets, no second Home
+// image -- Home just hides its baked light background in dark/party).
+int currentThemeMode = 0;
+void applyTheme(int mode) {
+  currentThemeMode = mode;
+  static const char *names[] = {"LIGHT", "DARK", "PARTY"};
+  Serial.printf("[THEME] %s\n", names[mode]);
+  if (homeBgImage) {
+    if (mode == 0) lv_obj_clear_flag(homeBgImage, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(homeBgImage, LV_OBJ_FLAG_HIDDEN);
+  }
+  uint32_t bg = mode == 0 ? COL_CREAM : (mode == 1 ? 0x1C1917 : 0x1B1420);
+  uint32_t grad = mode == 2 ? 0x46215C : bg;  // party: subtle purple vertical festival gradient
+  lv_obj_t *screens[] = {homeScreen, statusScreen, diagScreen};
+  for (lv_obj_t *scr : screens) {
+    if (!scr) continue;
+    lv_obj_set_style_bg_color(scr, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_grad_color(scr, lv_color_hex(grad), 0);
+    lv_obj_set_style_bg_grad_dir(scr, mode == 2 ? LV_GRAD_DIR_VER : LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+  }
+}
+
+// ================= Stage power-on (approved 5.7s startup step) =================
+// Cue timings ported from the approved sunnyStagePowerOn.js scene list:
+// Banners@0.00 TrussNeon@1.25 Stations@2.15 StageLights@3.10
+// PowerSurge@3.90 Hold@4.50, total 5.7s. First firmware pass approximates
+// the authored dark->lit region reveals with per-region dark overlays
+// fading out over the existing lit header art at the authored cues (no
+// new art assets -- SD-first rule; a full dark-art port can follow).
+// Header taps are swallowed until the stage is fully powered; Idle starts
+// only after [STAGE] power-on complete.
+bool stagePowerOnDone = false;
+lv_obj_t *stageOverlay = nullptr;
+lv_obj_t *stageRegions[4] = {nullptr, nullptr, nullptr, nullptr};
+uint32_t stageStartMs = 0;
+
+struct StageRegion {
+  int x, y, w, h;
+  float cue;
+};
+constexpr StageRegion STAGE_REGIONS[4] = {
+    {0, 33, 56, 113, 0.0f},    // left potato banner   (Banners)
+    {244, 33, 76, 113, 0.0f},  // right potato banner  (Banners)
+    {0, 0, 320, 33, 1.25f},    // truss beam           (TrussNeon)
+    {56, 33, 188, 113, 2.15f}, // medallion stations   (Stations)
+};
+
+// The stage art itself stays visible the whole time: the base header is
+// recolored near-black (powered-down stage), and per-region CLIPPED
+// copies of the same header asset brighten from dark to full color at
+// the authored cues -- lights coming alive, not rectangles uncovering.
+lv_obj_t *stageMainHeader = nullptr;  // set in buildHomeScreen
+
+void stageTick(lv_timer_t *timer) {
+  float t = (millis() - stageStartMs) / 1000.0f;
+  for (int i = 0; i < 4; i++) {
+    if (!stageRegions[i]) continue;
+    float p = (t - STAGE_REGIONS[i].cue) / 0.9f;
+    if (p < 0.0f) continue;
+    if (p > 1.0f) p = 1.0f;
+    lv_obj_t *img = lv_obj_get_child(stageRegions[i], 0);
+    lv_obj_set_style_image_recolor_opa(img, (lv_opa_t)(200.0f * (1.0f - p)), 0);
+  }
+  // remaining lighting -> FULL POWER: base stage ramps up through the
+  // StageLights (3.10) and PowerSurge (3.90) cues, complete by Hold (4.50)
+  if (stageMainHeader) {
+    float base = 200.0f;
+    if (t >= 4.5f) base = 0.0f;
+    else if (t >= 3.1f) base = 200.0f * (1.0f - (t - 3.1f) / 1.4f);
+    lv_obj_set_style_image_recolor_opa(stageMainHeader, (lv_opa_t)base, 0);
+  }
+  if (t >= 5.7f) {
+    lv_timer_delete(timer);
+    if (stageOverlay) {
+      lv_obj_delete(stageOverlay);
+      stageOverlay = nullptr;
+      for (int i = 0; i < 4; i++) stageRegions[i] = nullptr;
+    }
+    if (stageMainHeader) lv_obj_set_style_image_recolor_opa(stageMainHeader, 0, 0);
+    stagePowerOnDone = true;
+    Serial.println(F("[STAGE] power-on complete"));
+    startIdleAnimation();
+  }
+}
+
+void startStagePowerOn() {
+  Serial.println(F("[STAGE] power-on start"));
+  // powered-down stage: art visible but heavily dimmed
+  if (stageMainHeader) {
+    lv_obj_set_style_image_recolor(stageMainHeader, lv_color_hex(0x05050A), 0);
+    lv_obj_set_style_image_recolor_opa(stageMainHeader, 200, 0);  // powered-down but visibly present
+  }
+  stageOverlay = lv_obj_create(homeScreen);
+  lv_obj_remove_style_all(stageOverlay);
+  lv_obj_set_pos(stageOverlay, 0, 0);
+  lv_obj_set_size(stageOverlay, 320, HEADER_H);
+  lv_obj_add_flag(stageOverlay, LV_OBJ_FLAG_CLICKABLE);  // block nav until powered
+  for (int i = 0; i < 4; i++) {
+    // clipped window onto the SAME header asset; child image offset so the
+    // region shows its own slice, then brightened dark->full at its cue
+    lv_obj_t *clip = lv_obj_create(stageOverlay);
+    lv_obj_remove_style_all(clip);
+    lv_obj_set_pos(clip, STAGE_REGIONS[i].x, STAGE_REGIONS[i].y);
+    lv_obj_set_size(clip, STAGE_REGIONS[i].w, STAGE_REGIONS[i].h);
+    lv_obj_clear_flag(clip, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *img = lv_image_create(clip);
+    lv_image_set_src(img, &sunny_header_image);
+    lv_obj_set_pos(img, -STAGE_REGIONS[i].x, -STAGE_REGIONS[i].y);
+    lv_obj_set_style_image_recolor(img, lv_color_hex(0x05050A), 0);
+    lv_obj_set_style_image_recolor_opa(img, 200, 0);
+    stageRegions[i] = clip;
+  }
+  stageStartMs = millis();
+  lv_timer_create(stageTick, 50, nullptr);
 }
 
 // HOME visual stack (user-approved layering, back to front):
@@ -221,19 +620,20 @@ void buildHomeScreen() {
   lv_obj_remove_style_all(homeScreen);
   lv_obj_set_size(homeScreen, lv_pct(100), lv_pct(100));
 
-  lv_obj_t *bg = lv_image_create(homeScreen);
-  lv_image_set_src(bg, &sunny_home_bg_image);
-  lv_obj_set_pos(bg, 0, 0);
+  homeBgImage = lv_image_create(homeScreen);
+  lv_image_set_src(homeBgImage, &sunny_home_bg_image);
+  lv_obj_set_pos(homeBgImage, 0, 0);
 
   lv_obj_t *header = lv_image_create(homeScreen);
   lv_image_set_src(header, &sunny_header_image);
   lv_obj_set_pos(header, 0, 0);
+  stageMainHeader = header;  // power-on sequence dims/restores this object
 
   addNavSelectionOverlay(homeScreen, 0);  // HOME active -- patches sit on the header, under Sunny
 
-  lv_obj_t *sunny = lv_image_create(homeScreen);
-  lv_image_set_src(sunny, &sunny_idle_sprite);
-  lv_obj_set_pos(sunny, SUNNY_SPRITE_X, SUNNY_SPRITE_Y);
+  sunnySprite = lv_image_create(homeScreen);
+  lv_image_set_src(sunnySprite, &sunny_idle_sprite);
+  lv_obj_set_pos(sunnySprite, SUNNY_SPRITE_X, SUNNY_SPRITE_Y);
 
   // ---- Three-zone lower layout (user-directed): LEFT status readout,
   // CENTER Sunny, RIGHT animation controls. The tiny Rage/Headbang/Gyrate
@@ -262,10 +662,15 @@ void buildHomeScreen() {
   // beneath the ribbon (art bottom row 142): RAGE apex, HEADBANG/GYRATE
   // sides, IDLE bottom. d=38, center spacing 40.8px, all measured gaps
   // >=3px (ribbon 4px, Sunny 11px, screen edge 8px, safe line 3px).
-  makeModeCircle(260, 165, 38, &MODE_SPECS[0]);  // RAGE -- apex
-  makeModeCircle(227, 189, 38, &MODE_SPECS[1]);  // HEADBANG -- left
-  makeModeCircle(293, 189, 38, &MODE_SPECS[2]);  // GYRATE -- right
-  makeModeCircle(260, 213, 38, &MODE_SPECS[3]);  // IDLE -- bottom (mode select, distinct from the left status readout)
+  // 2x2 grid packed to the right, sized around the MEASURED 27-frame
+  // Headbang envelope (x 74..247): left column edge sits at x=247 --
+  // zero-clearance contact with the single most extreme swing frame,
+  // >=5px clear of every other frame (a fully clear layout is impossible
+  // at readable sizes; least-intrusive placement per design rule).
+  makeModeCircle(262, 172, 30, &MODE_SPECS[0]);  // RAGE
+  makeModeCircle(297, 172, 30, &MODE_SPECS[1]);  // HEADBANG
+  makeModeCircle(262, 209, 30, &MODE_SPECS[2]);  // GYRATE
+  makeModeCircle(297, 209, 30, &MODE_SPECS[3]);  // IDLE
 
   addNavHitboxes(homeScreen, NAV_HITBOXES);  // top input layer
 }
@@ -397,6 +802,9 @@ void makeHardwareRow(lv_obj_t *panel, const char *name, const char *detail) {
 
 // Three side-by-side selectable cards (LED Modes / background modes) with
 // mock-local selection state -- SunnyModeCard / SunnyBackgroundPicker.
+struct CardChoiceGroup;
+extern CardChoiceGroup backgroundGroup;  // Diag's Light/Dark/Party picker -- drives the real theme
+
 struct CardChoiceGroup {
   lv_obj_t *cards[3];
   int selected;
@@ -444,6 +852,10 @@ void makeCardChoiceRow(lv_obj_t *panel, CardChoiceGroup *group, const char *titl
         bool active = (g->cards[c] == clicked);
         if (active) g->selected = c;
         styleChoiceCard(g->cards[c], active);
+      }
+      if (g == &backgroundGroup) {  // Diag background picker -> real theme switch
+        applyTheme(g->selected);
+        return;
       }
     }, LV_EVENT_CLICKED, group);
   }
@@ -523,15 +935,21 @@ void buildDiagScreen() {
 void showHomeScreen() {
   Serial.println(F("[SCREEN] HOME"));
   lv_screen_load(homeScreen);
+  if (stagePowerOnDone) {  // resume the active animation on return to Home
+    if (currentAnimState == SunnyAnimState::HEADBANG) startHeadbangAnimation();
+    else startIdleAnimation();
+  }
 }
 
 void showStatusScreen() {
   Serial.println(F("[SCREEN] STATUS"));
+  stopAnimations();  // no invisible SD frame activity behind other screens
   lv_screen_load(statusScreen);
 }
 
 void showDiagScreen() {
   Serial.println(F("[SCREEN] DIAG"));
+  stopAnimations();
   lv_screen_load(diagScreen);
 }
 
@@ -634,6 +1052,7 @@ void bootTimerCallback(lv_timer_t *timer) {
     loadingScreen = nullptr;
     loadingLabel = nullptr;
     loadingBar = nullptr;
+    startStagePowerOn();  // approved startup order: HOME appears, stage lights up, THEN Idle starts
   }
 }
 
@@ -680,6 +1099,7 @@ void showLoadingScreen() {
 // docs/DISPLAY_HARDWARE.md's "Standalone-first safety rule".
 
 void setup() {
+  Serial.setRxBufferSize(8192);  // absorb SD write stalls during SFX serial file transfers
   Serial.begin(115200);
   uint32_t waitStart = millis();
   while (!Serial && (millis() - waitStart) < 3000) delay(10);
@@ -716,9 +1136,24 @@ void setup() {
 #else
   // TEMPORARY V1.2.3 build -- see block at top of file. Startup flow:
   // LOADING (60s approved boot sequence, logo showcase) -> HOME.
+  // Pre-allocate the animation pipeline's two frame buffers BEFORE the
+  // LVGL screens fragment the heap -- 2x contiguous 52KB is guaranteed
+  // here (measured ~148KB free), not after UI construction.
+  hbBufDisplay = static_cast<uint8_t *>(malloc(HB_BUF_DISPLAY_SIZE));
+  size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  hbPrefetchCap = largest > 20 * 1024 + 4096 ? largest - 4096 : 0;
+  if (hbPrefetchCap > 46 * 1024) hbPrefetchCap = 46 * 1024;
+  hbBufPrefetch = hbPrefetchCap ? static_cast<uint8_t *>(malloc(hbPrefetchCap)) : nullptr;
+  Serial.printf("[ANIM] frame buffers: display %s (51KB), prefetch %s (%uKB of %uKB largest), heap now %lu\n",
+                hbBufDisplay ? "OK" : "FAILED", hbBufPrefetch ? "OK" : "none",
+                (unsigned)(hbPrefetchCap / 1024), (unsigned)(largest / 1024),
+                (unsigned long)esp_get_free_heap_size());
+
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();
+  randomSeed(esp_random());  // headbang repeat-count randomness (approved 5-10 reps)
+  applyTheme(1);             // DARK is the default boot theme (user-approved); Home's first frame is already dark
   showLoadingScreen();
 #endif
 
@@ -730,5 +1165,24 @@ void loop() {
   unsigned long now = millis();
   updateDisplayManager(now);
   updateActiveScreen();
+
+  // Development serial services: SD file provisioning ("SFX PUT ...")
+  // and remote animation triggers ("SFX ANIM ...") so playback can be
+  // exercised and measured without physically tapping the panel.
+  if (Serial.available()) {
+    String line = Serial.readStringUntil('\n');
+    line.trim();
+    if (line.length() > 0 && !handleSerialFileTransferLine(line)) {
+      if (line == "SFX ANIM HEADBANG") startHeadbangAnimation();
+      else if (line == "SFX ANIM IDLE") startIdleAnimation();
+      else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu\n", (unsigned long)esp_get_free_heap_size());
+      else if (line.startsWith("SFX TEMPO ")) {
+        clockPercent = line.substring(10).toInt();
+        if (clockPercent < 50) clockPercent = 50;
+        if (clockPercent > 120) clockPercent = 120;
+        Serial.printf("[ANIM] clock tempo %d%%\n", clockPercent);
+      }
+    }
+  }
   delay(5);  // LVGL's own recommendation: a small yield between timer_handler() calls
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Arduino.h>  // String (serial transfer API below)
+
 // SD HARDWARE layer (V1.2.3 bring-up, user-approved SPI reallocation).
 // Sole owner of the microSD card's SPI bus and filesystem mount. The card
 // gets the freed hardware VSPI host on the board's own SD pins (CS 5,
@@ -26,3 +28,17 @@ bool isSDReady();
 //   /sunny/animations/<state>..., /sunny/boot) -- directories only, no
 //   assets are copied yet.
 void runSDValidation();
+
+// V1.2.4 additions:
+// True if the file exists on the mounted card (VFS path, e.g.
+// "/sunny/animations/headbang/f01.bin").
+bool sdFileExists(const char *path);
+
+// Serial file-transfer service (development provisioning): lets the host
+// push asset files onto the in-device microSD over the USB serial link.
+// Protocol (115200 baud):  host sends "SFX PUT <path> <size>\n", firmware
+// replies "SFX READY", host streams <size> raw bytes, firmware writes
+// them to <path> and replies "SFX OK <n>" (or "SFX ERR <reason>").
+// The caller (main loop) reads serial lines and passes them here;
+// returns true if the line was an SFX transfer request it handled.
+bool handleSerialFileTransferLine(const String &line);

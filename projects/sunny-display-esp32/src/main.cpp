@@ -8,7 +8,8 @@
 #include "UIState.h"
 #include <FS.h>
 #include <SD.h>
-#include "sunny_headbang_frames.h"  // approved timing/offsets only -- frame PIXELS live on microSD
+#include "sunny_headbang_frames.h"
+#include "sunny_stage_cues.h"  // approved timing/offsets only -- frame PIXELS live on microSD
 
 // ---------------------------------------------------------------------------
 // TEMPORARY — V1.2.3 three-screen UI (2026-08-16, uncommitted).
@@ -67,7 +68,8 @@ lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
 lv_obj_t *diagScreen = nullptr;
 lv_obj_t *sunnySprite = nullptr;   // the ONE Sunny foreground layer -- idle sprite or SD frame
-lv_obj_t *homeBgImage = nullptr;   // Home's baked light-mode background (hidden in dark/party)
+lv_obj_t *homeBgImage = nullptr;     // Home's baked light-mode background (hidden in dark/party)
+lv_obj_t *homeHeaderImage = nullptr;  // the fully-lit runtime header (hidden during stage power-on)
 
 void showHomeScreen();
 void showStatusScreen();
@@ -514,98 +516,170 @@ void applyTheme(int mode) {
   }
 }
 
-// ================= Stage power-on (approved 5.7s startup step) =================
-// Cue timings ported from the approved sunnyStagePowerOn.js scene list:
-// Banners@0.00 TrussNeon@1.25 Stations@2.15 StageLights@3.10
-// PowerSurge@3.90 Hold@4.50, total 5.7s. First firmware pass approximates
-// the authored dark->lit region reveals with per-region dark overlays
-// fading out over the existing lit header art at the authored cues (no
-// new art assets -- SD-first rule; a full dark-art port can follow).
-// Header taps are swallowed until the stage is fully powered; Idle starts
-// only after [STAGE] power-on complete.
+// ================= Stage power-on (REBUILT: real lighting states) =================
+// User-directed rebuild: the black-overlay technique is gone. The stage
+// now powers on via 12 complete stage-lighting FRAMES generated from the
+// approved art (dim structure -> banner glows -> truss neon -> station
+// discs -> surge -> full), stored on the microSD at
+// /sunny/ui/stage_power/s01..s12.bin (SD-first rule). Light groups use
+// feathered organic masks that follow the light shapes -- no rectangles.
+// s12 is byte-identical to the runtime header composited on the dark
+// canvas, so the handoff is seamless. Timing keeps the authored 5.7s
+// envelope and cue order, with small flicker states.
 bool stagePowerOnDone = false;
-lv_obj_t *stageOverlay = nullptr;
-lv_obj_t *stageRegions[4] = {nullptr, nullptr, nullptr, nullptr};
+lv_obj_t *stageOverlay = nullptr;      // input blocker while powering
+lv_obj_t *stageAnimImage = nullptr;    // the frame display object
 uint32_t stageStartMs = 0;
+uint8_t *stageBuf = nullptr;
+constexpr size_t STAGE_BUF_SIZE = 49 * 1024;  // I8 shared-palette frames are 47,756B
+lv_image_dsc_t stageDsc;
+int stageCueIndex = -1;
 
-struct StageRegion {
-  int x, y, w, h;
-  float cue;
-};
-constexpr StageRegion STAGE_REGIONS[4] = {
-    {0, 33, 56, 113, 0.0f},    // left potato banner   (Banners)
-    {244, 33, 76, 113, 0.0f},  // right potato banner  (Banners)
-    {0, 0, 320, 33, 1.25f},    // truss beam           (TrussNeon)
-    {56, 33, 188, 113, 2.15f}, // medallion stations   (Stations)
-};
+// Cue table now generated from the authored curves: sunny_stage_cues.h
 
-// The stage art itself stays visible the whole time: the base header is
-// recolored near-black (powered-down stage), and per-region CLIPPED
-// copies of the same header asset brighten from dark to full color at
-// the authored cues -- lights coming alive, not rectangles uncovering.
-lv_obj_t *stageMainHeader = nullptr;  // set in buildHomeScreen
+void ensureAnimationBuffers() {  // called once the stage buffer is freed
+  if (!hbBufDisplay) hbBufDisplay = static_cast<uint8_t *>(malloc(HB_BUF_DISPLAY_SIZE));
+  if (!hbBufPrefetch) {
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    hbPrefetchCap = largest > 20 * 1024 + 4096 ? largest - 4096 : 0;
+    if (hbPrefetchCap > 46 * 1024) hbPrefetchCap = 46 * 1024;
+    hbBufPrefetch = hbPrefetchCap ? static_cast<uint8_t *>(malloc(hbPrefetchCap)) : nullptr;
+  }
+  Serial.printf("[ANIM] frame buffers: display %s, prefetch %s (%uKB), heap %lu\n",
+                hbBufDisplay ? "OK" : "FAILED", hbBufPrefetch ? "OK" : "none",
+                (unsigned)(hbPrefetchCap / 1024), (unsigned long)esp_get_free_heap_size());
+}
+
+bool loadStageState(const char *name) {
+  char path[64];
+  snprintf(path, sizeof(path), "/sunny/ui/stage_power/%s.bin", name);
+  File f = SD.open(path);
+  if (!f) return false;
+  size_t size = f.size();
+  if (size < 12 || size > STAGE_BUF_SIZE) { f.close(); return false; }
+  size_t got = f.read(stageBuf, size);
+  f.close();
+  if (got != size) return false;
+  stageDsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+  stageDsc.header.cf = LV_COLOR_FORMAT_I8;
+  stageDsc.header.w = 320;
+  stageDsc.header.h = 146;
+  stageDsc.header.stride = 320;
+  stageDsc.data_size = 1024 + 320 * 146;
+  stageDsc.data = stageBuf + 12;
+  return true;
+}
+
+// Row-partial state load: reads ONLY the changed rows into the persistent
+// frame buffer (a truss flicker reads ~29KB instead of 93KB), keeping the
+// clock-driven timeline honest at full RGB565 fidelity.
+bool loadStageStateRows(const char *name, int ry, int rh) {
+  char path[64];
+  snprintf(path, sizeof(path), "/sunny/ui/stage_power/%s.bin", name);
+  File f = SD.open(path);
+  if (!f) return false;
+  size_t offset = 12 + 1024 + (size_t)ry * 320;  // past header+shared palette (identical every state)
+  size_t bytes = (size_t)rh * 320;
+  bool ok = f.seek(offset) && f.read(stageBuf + offset, bytes) == bytes;
+  f.close();
+  return ok;
+}
+
+void finishStagePowerOn() {
+  if (homeHeaderImage) lv_obj_clear_flag(homeHeaderImage, LV_OBJ_FLAG_HIDDEN);
+  if (stageAnimImage) { lv_obj_delete(stageAnimImage); stageAnimImage = nullptr; }
+  if (stageOverlay) { lv_obj_delete(stageOverlay); stageOverlay = nullptr; }
+  if (stageBuf) { free(stageBuf); stageBuf = nullptr; }
+  ensureAnimationBuffers();  // the freed stage buffer region now hosts the animation buffers
+  stagePowerOnDone = true;
+  Serial.println(F("[STAGE] power-on complete"));
+  startIdleAnimation();
+}
+
+// clock-driven: the authored timeline decides which lighting state should
+// be visible NOW; stale intermediate states are skipped, never queued.
+uint32_t stageSdSumMs = 0, stageSdMaxMs = 0, stageMaxLateMs = 0;
+int stageShown = 0, stageSkipped = 0;
 
 void stageTick(lv_timer_t *timer) {
-  float t = (millis() - stageStartMs) / 1000.0f;
-  for (int i = 0; i < 4; i++) {
-    if (!stageRegions[i]) continue;
-    float p = (t - STAGE_REGIONS[i].cue) / 0.9f;
-    if (p < 0.0f) continue;
-    if (p > 1.0f) p = 1.0f;
-    lv_obj_t *img = lv_obj_get_child(stageRegions[i], 0);
-    lv_obj_set_style_image_recolor_opa(img, (lv_opa_t)(200.0f * (1.0f - p)), 0);
-  }
-  // remaining lighting -> FULL POWER: base stage ramps up through the
-  // StageLights (3.10) and PowerSurge (3.90) cues, complete by Hold (4.50)
-  if (stageMainHeader) {
-    float base = 200.0f;
-    if (t >= 4.5f) base = 0.0f;
-    else if (t >= 3.1f) base = 200.0f * (1.0f - (t - 3.1f) / 1.4f);
-    lv_obj_set_style_image_recolor_opa(stageMainHeader, (lv_opa_t)base, 0);
-  }
-  if (t >= 5.7f) {
-    lv_timer_delete(timer);
-    if (stageOverlay) {
-      lv_obj_delete(stageOverlay);
-      stageOverlay = nullptr;
-      for (int i = 0; i < 4; i++) stageRegions[i] = nullptr;
+  uint32_t elapsed = millis() - stageStartMs;
+  int wanted = stageCueIndex;
+  while (wanted + 1 < STAGE_POWER_CUE_COUNT && STAGE_POWER_CUES[wanted + 1].atMs <= elapsed) wanted++;
+  if (wanted != stageCueIndex && stageAnimImage) {
+    if (stageCueIndex >= 0 && wanted > stageCueIndex + 1) stageSkipped += wanted - stageCueIndex - 1;
+    stageCueIndex = wanted;
+    if (wanted >= STAGE_POWER_CUE_COUNT - 1) {  // FULL POWER: reveal the real runtime header
+      lv_obj_clear_flag(homeHeaderImage, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_delete(stageAnimImage);
+      stageAnimImage = nullptr;
+      Serial.println(F("[STAGE] full power"));
+    } else {
+      uint32_t t0 = millis();
+      const StagePowerCue &c = STAGE_POWER_CUES[wanted];
+      if (loadStageStateRows(c.name, c.ry, c.rh)) {  // changed rows only, in place
+        lv_area_t area = {(lv_coord_t)c.rx, (lv_coord_t)c.ry, (lv_coord_t)(c.rx + c.rw - 1), (lv_coord_t)(c.ry + c.rh - 1)};
+        lv_obj_invalidate_area(stageAnimImage, &area);
+        lv_refr_now(nullptr);
+      }
+      uint32_t dt = millis() - t0;
+      stageSdSumMs += dt;
+      if (dt > stageSdMaxMs) stageSdMaxMs = dt;
+      stageShown++;
+      uint32_t late = (millis() - stageStartMs) - STAGE_POWER_CUES[wanted].atMs;
+      if (late > stageMaxLateMs) stageMaxLateMs = late;
     }
-    if (stageMainHeader) lv_obj_set_style_image_recolor_opa(stageMainHeader, 0, 0);
-    stagePowerOnDone = true;
-    Serial.println(F("[STAGE] power-on complete"));
-    startIdleAnimation();
+  }
+  if (elapsed >= 5700) {
+    lv_timer_delete(timer);
+    Serial.printf("[STAGE] timeline: %d states shown, %d skipped, load avg %lums max %lums, max lateness %lums\n",
+                  stageShown, stageSkipped, (unsigned long)(stageShown ? stageSdSumMs / stageShown : 0),
+                  (unsigned long)stageSdMaxMs, (unsigned long)stageMaxLateMs);
+    finishStagePowerOn();
   }
 }
 
-void startStagePowerOn() {
-  Serial.println(F("[STAGE] power-on start"));
-  // powered-down stage: art visible but heavily dimmed
-  if (stageMainHeader) {
-    lv_obj_set_style_image_recolor(stageMainHeader, lv_color_hex(0x05050A), 0);
-    lv_obj_set_style_image_recolor_opa(stageMainHeader, 200, 0);  // powered-down but visibly present
+// Called BEFORE Home becomes visible: hides the fully-lit runtime header
+// and stages the powered-down first frame so Home's very first rendered
+// frame is already the dark stage. Returns false -> caller uses the safe
+// fallback (straight to full power, header visible).
+bool prepareStagePowerOn() {
+  bool framesOk = stageBuf && sdFileExists("/sunny/ui/stage_power/s01.bin");
+  if (!framesOk) {
+    Serial.printf("[STAGE] skipping to full power (%s)\n", stageBuf ? "frames missing on SD" : "no frame buffer");
+    if (stageBuf) { free(stageBuf); stageBuf = nullptr; }
+    return false;
   }
-  stageOverlay = lv_obj_create(homeScreen);
+  stageShown = 0;
+  stageSkipped = 0;
+  stageSdSumMs = stageSdMaxMs = stageMaxLateMs = 0;
+  lv_obj_add_flag(homeHeaderImage, LV_OBJ_FLAG_HIDDEN);  // no lit header until the full-power cue
+  stageAnimImage = lv_image_create(homeScreen);
+  lv_obj_set_pos(stageAnimImage, 0, 0);
+  uint32_t t0 = millis();
+  if (!loadStageState(STAGE_POWER_CUES[0].name)) {
+    Serial.println(F("[STAGE] first frame load failed -- skipping to full power"));
+    lv_obj_delete(stageAnimImage);
+    stageAnimImage = nullptr;
+    lv_obj_clear_flag(homeHeaderImage, LV_OBJ_FLAG_HIDDEN);
+    free(stageBuf);
+    stageBuf = nullptr;
+    return false;
+  }
+  lv_image_set_src(stageAnimImage, &stageDsc);
+  Serial.printf("[STAGE] initial dark frame ready (%lums preload)\n", (unsigned long)(millis() - t0));
+  stageOverlay = lv_obj_create(homeScreen);  // input blocker until powered
   lv_obj_remove_style_all(stageOverlay);
   lv_obj_set_pos(stageOverlay, 0, 0);
   lv_obj_set_size(stageOverlay, 320, HEADER_H);
-  lv_obj_add_flag(stageOverlay, LV_OBJ_FLAG_CLICKABLE);  // block nav until powered
-  for (int i = 0; i < 4; i++) {
-    // clipped window onto the SAME header asset; child image offset so the
-    // region shows its own slice, then brightened dark->full at its cue
-    lv_obj_t *clip = lv_obj_create(stageOverlay);
-    lv_obj_remove_style_all(clip);
-    lv_obj_set_pos(clip, STAGE_REGIONS[i].x, STAGE_REGIONS[i].y);
-    lv_obj_set_size(clip, STAGE_REGIONS[i].w, STAGE_REGIONS[i].h);
-    lv_obj_clear_flag(clip, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *img = lv_image_create(clip);
-    lv_image_set_src(img, &sunny_header_image);
-    lv_obj_set_pos(img, -STAGE_REGIONS[i].x, -STAGE_REGIONS[i].y);
-    lv_obj_set_style_image_recolor(img, lv_color_hex(0x05050A), 0);
-    lv_obj_set_style_image_recolor_opa(img, 200, 0);
-    stageRegions[i] = clip;
-  }
+  lv_obj_add_flag(stageOverlay, LV_OBJ_FLAG_CLICKABLE);
+  stageCueIndex = 0;  // s01 already displayed
+  return true;
+}
+
+void beginStagePowerOn() {
+  Serial.println(F("[STAGE] power-on start"));
   stageStartMs = millis();
-  lv_timer_create(stageTick, 50, nullptr);
+  lv_timer_create(stageTick, 10, nullptr);
 }
 
 // HOME visual stack (user-approved layering, back to front):
@@ -627,7 +701,7 @@ void buildHomeScreen() {
   lv_obj_t *header = lv_image_create(homeScreen);
   lv_image_set_src(header, &sunny_header_image);
   lv_obj_set_pos(header, 0, 0);
-  stageMainHeader = header;  // power-on sequence dims/restores this object
+  homeHeaderImage = header;
 
   addNavSelectionOverlay(homeScreen, 0);  // HOME active -- patches sit on the header, under Sunny
 
@@ -1047,12 +1121,20 @@ void bootTimerCallback(lv_timer_t *timer) {
   if (elapsed >= BOOT_DURATION_MS + 500) {
     lv_timer_delete(timer);
     Serial.println(F("[BOOT] loading complete -- handing off to HOME"));
+    bool staged = prepareStagePowerOn();  // dark first frame ready BEFORE Home is visible
     showHomeScreen();
     lv_obj_delete(loadingScreen);
     loadingScreen = nullptr;
     loadingLabel = nullptr;
     loadingBar = nullptr;
-    startStagePowerOn();  // approved startup order: HOME appears, stage lights up, THEN Idle starts
+    if (staged) {
+      beginStagePowerOn();
+    } else {  // safe fallback: full-lit header, no animation
+      ensureAnimationBuffers();
+      stagePowerOnDone = true;
+      Serial.println(F("[STAGE] power-on complete"));
+      startIdleAnimation();
+    }
   }
 }
 
@@ -1125,6 +1207,15 @@ void setup() {
   }
   Serial.printf("[SYSTEM] free heap after SD: %u bytes\n", (unsigned)esp_get_free_heap_size());
 
+  // Claim the stage frame buffer AFTER the SD/FAT driver has taken its
+  // working memory (claiming first starves esp_vfs_fat_register) but
+  // BEFORE screen construction fragments the large DRAM region. Freed at
+  // power-on completion; the region then hosts the animation buffers.
+  stageBuf = static_cast<uint8_t *>(malloc(STAGE_BUF_SIZE));
+  Serial.printf("[STAGE] frame buffer %s (heap %lu, largest %u)\n", stageBuf ? "allocated" : "ALLOCATION FAILED",
+                (unsigned long)esp_get_free_heap_size(),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+
   // V1.2.2: touch is now calibrated with physically-measured constants
   // (see TouchManager.cpp) -- boot into the normal touch-validation
   // screen. showScreen(CALIBRATION) remains available as a diagnostic/
@@ -1136,19 +1227,6 @@ void setup() {
 #else
   // TEMPORARY V1.2.3 build -- see block at top of file. Startup flow:
   // LOADING (60s approved boot sequence, logo showcase) -> HOME.
-  // Pre-allocate the animation pipeline's two frame buffers BEFORE the
-  // LVGL screens fragment the heap -- 2x contiguous 52KB is guaranteed
-  // here (measured ~148KB free), not after UI construction.
-  hbBufDisplay = static_cast<uint8_t *>(malloc(HB_BUF_DISPLAY_SIZE));
-  size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  hbPrefetchCap = largest > 20 * 1024 + 4096 ? largest - 4096 : 0;
-  if (hbPrefetchCap > 46 * 1024) hbPrefetchCap = 46 * 1024;
-  hbBufPrefetch = hbPrefetchCap ? static_cast<uint8_t *>(malloc(hbPrefetchCap)) : nullptr;
-  Serial.printf("[ANIM] frame buffers: display %s (51KB), prefetch %s (%uKB of %uKB largest), heap now %lu\n",
-                hbBufDisplay ? "OK" : "FAILED", hbBufPrefetch ? "OK" : "none",
-                (unsigned)(hbPrefetchCap / 1024), (unsigned)(largest / 1024),
-                (unsigned long)esp_get_free_heap_size());
-
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();
@@ -1176,6 +1254,17 @@ void loop() {
       if (line == "SFX ANIM HEADBANG") startHeadbangAnimation();
       else if (line == "SFX ANIM IDLE") startIdleAnimation();
       else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu\n", (unsigned long)esp_get_free_heap_size());
+      else if (line.startsWith("SFX LS ")) {
+        File d = SD.open(line.substring(7).c_str());
+        if (!d) Serial.println(F("[SD] LS: no such dir"));
+        else {
+          for (File e = d.openNextFile(); e; e = d.openNextFile()) {
+            Serial.printf("[SD] LS %s%s (%lu)\n", e.name(), e.isDirectory() ? "/" : "", (unsigned long)e.size());
+            e.close();
+          }
+          d.close();
+        }
+      }
       else if (line.startsWith("SFX TEMPO ")) {
         clockPercent = line.substring(10).toInt();
         if (clockPercent < 50) clockPercent = 50;

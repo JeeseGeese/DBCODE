@@ -1,0 +1,96 @@
+#pragma once
+
+#include <Arduino.h>
+
+// LINK layer -- Sunny display <-> body communication (V1.2.6, physically
+// validated 2026-08-17: 32/32 PING/PONG, 8/8 GET_STATUS, zero desyncs,
+// with the touchscreen powered ONLY via its P2 "Serial Port" connector
+// and USB-C fully disconnected -- see
+// docs/V1.2.5_TOUCHSCREEN_VALIDATION.md and the body project's matching
+// link-architecture doc for the full validation record).
+//
+// Uses the board's physical 4-pin "Serial Port" connector (P2), which
+// per the manufacturer's own schematic IS UART0 -- "connected to the
+// same serial port as the onboard USB-to-serial port module" (the
+// manual's own words), not an independent second UART. CONSEQUENCE:
+// this link uses the SAME `Serial` object as every debug log line and
+// the "SFX ..." dev-command parser in main.cpp's loop(). It does not own
+// a separate UART and does not read Serial itself -- main.cpp's single
+// existing Serial-reading block calls handleLinkLine() for any line
+// that isn't an "SFX ..." command.
+//
+// FINAL VALIDATED OPERATING MODE: P2 pin 1 = +5V (from Sunny's
+// regulated rail) / pin 2 = GND / pin 3 = TXD0 -> body RX / pin 4 =
+// RXD0 <- body TX. Touchscreen USB-C is disconnected during normal
+// operation (CH340 contends with the body's TX on the shared RXD0 net
+// whenever a USB host is actively enumerated -- physically confirmed;
+// power-only via P2 does not have this problem, also physically
+// confirmed). NEVER connect touchscreen USB-C and Sunny's external 5V
+// simultaneously -- proven unsafe from the schematic (both would drive
+// the same undiode-isolated raw +5V node).
+//
+// Development workflow: disconnect the P2 cable before flashing over
+// USB-C or using `pio device monitor` interactively; reconnect P2 (and
+// only P2 -- never with USB-C also attached) to run on Sunny's power.
+//
+// This link remains an ADDITIONAL, optional control path: the display
+// must boot and run its full standalone UI whether or not P2 is present
+// or the body controller is responding. No UI/animation code may block
+// on or be gated by link state.
+//
+// Protocol (newline-delimited ASCII, 115200 baud):
+//   PING                          -> PONG                  (heartbeat)
+//   GET_STATUS                    -> STATUS BODY_LIGHTS=<0|1> LED_MODE=...
+//                                     MUTED=... AUDIO_MODE=... BRIGHTNESS=...
+//   BODY_LIGHTS ON | BODY_LIGHTS OFF -> STATE BODY_LIGHTS ON|OFF
+//     (body also sends STATE BODY_LIGHTS unsolicited whenever the real
+//     state changes for ANY reason, e.g. the physical mute button)
+//   (invalid request)             -> ERR <reason>
+
+// One-time announce + initial GET_STATUS attempt. Call once from
+// setup(), after Serial.begin().
+void initLinkManager();
+
+// Call once per loop() iteration. Drives a modest PING heartbeat (needed
+// so isBodyLinked() correctly decays if the body goes quiet -- an idle
+// but healthy link would otherwise never emit any traffic to prove it's
+// still alive). Never blocks.
+void updateLinkManager(unsigned long nowMs);
+
+// Classifies one already-trimmed, newline-stripped line from `Serial`.
+// Returns true if this module recognized and handled it -- false means
+// the caller should try other handlers (e.g. "SFX ..." commands) or
+// ignore it. Never blocks.
+bool handleLinkLine(const String &line);
+
+// Sends "PING\n". Logs "[LINK] TX PING".
+void sendLinkPing();
+
+// Sends "GET_STATUS\n". Logs "[LINK] TX GET_STATUS". Call when the link
+// first comes online and whenever the Status screen is opened, so its
+// toggle reflects fresh reality.
+void sendLinkGetStatus();
+
+// Sends "BODY_LIGHTS ON\n" or "BODY_LIGHTS OFF\n". Logs
+// "[LINK] TX BODY_LIGHTS ON|OFF". Does NOT optimistically update
+// isBodyLightsOn() -- the UI must wait for a real STATE reply (the body
+// is authoritative).
+void sendBodyLightsCommand(bool on);
+
+// True if a PONG/STATUS/STATE line has been received within the last
+// LINK_TIMEOUT_MS. False (never blocks/crashes) whenever P2 is
+// disconnected or the body controller isn't responding -- the normal,
+// fully-supported standalone state.
+bool isBodyLinked();
+
+// The body's last CONFIRMED Body Lights state (from a STATUS or STATE
+// reply -- never from an unconfirmed request). Only meaningful if
+// bodyLightsKnown() is true.
+bool isBodyLightsOn();
+bool bodyLightsKnown();
+
+// Last-known full raw status line verbatim after "STATUS " (e.g.
+// "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0
+// BRIGHTNESS=62"). Empty if never received. Kept for future fields
+// (LED_MODE/AUDIO_MODE/BRIGHTNESS) not yet consumed by any UI control.
+const char *lastBodyStatus();

@@ -13,6 +13,7 @@
 #include "sunny_rage_frames.h"
 #include "sunny_railrider_frames.h"
 #include "sunny_stage_cues.h"  // approved timing/offsets only -- frame PIXELS live on microSD
+#include "LinkManager.h"       // PLANNED/NOT YET WIRED -- see docs/V1.2.5_TOUCHSCREEN_VALIDATION.md §11
 
 // ---------------------------------------------------------------------------
 // TEMPORARY — V1.2.3 three-screen UI (2026-08-16, uncommitted).
@@ -1108,7 +1109,10 @@ lv_obj_t *makeLabel(lv_obj_t *parent, const char *text, uint32_t color) {
 }
 
 // "Label + description on the left, switch on the right" -- SunnyToggle.
-void makeToggleRow(lv_obj_t *panel, const char *label, const char *description, bool checked) {
+// Returns the switch object so a caller that needs to wire it to a real
+// control (as opposed to the still-mock Audio Reactive/Motor rows) can
+// attach an event handler and later sync its checked-state.
+lv_obj_t *makeToggleRow(lv_obj_t *panel, const char *label, const char *description, bool checked) {
   lv_obj_t *row = lv_obj_create(panel);
   lv_obj_remove_style_all(row);
   lv_obj_set_width(row, lv_pct(100));
@@ -1129,6 +1133,33 @@ void makeToggleRow(lv_obj_t *panel, const char *label, const char *description, 
   lv_obj_set_size(toggle, 46, 24);
   lv_obj_set_style_bg_color(toggle, lv_color_hex(COL_SUNFLOWER), (uint32_t)LV_PART_INDICATOR | (uint32_t)LV_STATE_CHECKED);
   if (checked) lv_obj_add_state(toggle, LV_STATE_CHECKED);
+  return toggle;
+}
+
+// Real Body Lights control (the ONLY toggle wired to the link this pass --
+// Audio Reactive/Motor stay mock per the approved scope). Body is
+// authoritative: tapping never optimistically flips the switch -- it
+// requests the opposite of the last CONFIRMED state and immediately
+// reverts LVGL's own built-in toggle-on-click, so the visual only ever
+// moves once a real STATE reply (or unsolicited push, e.g. from the
+// physical Mute button) arrives. See syncBodyLightsToggle(), called every
+// loop() tick.
+lv_obj_t *bodyLightsToggle = nullptr;
+
+void bodyLightsToggleEvent(lv_event_t *e) {
+  lv_obj_t *toggle = static_cast<lv_obj_t *>(lv_event_get_target(e));
+  sendBodyLightsCommand(!isBodyLightsOn());
+  if (isBodyLightsOn()) lv_obj_add_state(toggle, LV_STATE_CHECKED);
+  else lv_obj_clear_state(toggle, LV_STATE_CHECKED);
+}
+
+void syncBodyLightsToggle() {
+  if (!bodyLightsToggle || !bodyLightsKnown()) return;
+  bool want = isBodyLightsOn();
+  bool have = lv_obj_has_state(bodyLightsToggle, LV_STATE_CHECKED);
+  if (want == have) return;
+  if (want) lv_obj_add_state(bodyLightsToggle, LV_STATE_CHECKED);
+  else lv_obj_clear_state(bodyLightsToggle, LV_STATE_CHECKED);
 }
 
 // "Label + value, slider underneath" -- SunnySlider (mock local values).
@@ -1236,7 +1267,8 @@ void buildStatusScreen() {
   lv_obj_t *behavior = makePanel(content);
   makeLabel(behavior, "Behavior", COL_CHARCOAL);
   makeToggleRow(behavior, "Audio Reactive", "Respond to music", true);
-  makeToggleRow(behavior, "LEDs", "Body lights", true);
+  bodyLightsToggle = makeToggleRow(behavior, "LEDs", "Body lights", false);  // real state arrives via link
+  lv_obj_add_event_cb(bodyLightsToggle, bodyLightsToggleEvent, LV_EVENT_CLICKED, nullptr);
   makeToggleRow(behavior, "Motor", "Sunny movement", true);
 
   lv_obj_t *ledModes = makePanel(content);
@@ -1365,6 +1397,7 @@ void showStatusScreen() {
   Serial.println(F("[SCREEN] STATUS"));
   stopAnimations();  // no invisible SD frame activity behind other screens
   lv_screen_load(statusScreen);
+  sendLinkGetStatus();  // refresh Body Lights (and other future fields) from real body state on open
 }
 
 void showDiagScreen() {
@@ -1584,12 +1617,19 @@ void setup() {
 
   printDisplayManagerStatus();
   printTouchManagerStatus();
+
+  // PLANNED body-controller link (V1.2.6, not yet wired): starts a second,
+  // independent UART -- never gates or blocks any UI/animation code above.
+  // If nothing is physically connected, this is a silent no-op forever.
+  initLinkManager();
 }
 
 void loop() {
   unsigned long now = millis();
   updateDisplayManager(now);
   updateActiveScreen();
+  updateLinkManager(now);
+  syncBodyLightsToggle();  // cheap no-op when unchanged; only touches LVGL state on a real confirmed change
 
   // Development serial services: SD file provisioning ("SFX PUT ...")
   // and remote animation triggers ("SFX ANIM ...") so playback can be
@@ -1613,6 +1653,10 @@ void loop() {
         Serial.println(F("[AUTO] dev fast-forward: sway timer expired"));
       }
       else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu\n", (unsigned long)esp_get_free_heap_size());
+      // PLANNED body-link dev triggers (V1.2.6, not yet wired) -- transport-only, no hardware manipulation
+      else if (line == "SFX LINK PING") sendLinkPing();
+      else if (line == "SFX LINK STATUS") sendLinkGetStatus();
+      else if (line == "SFX LINK") Serial.printf("[LINK] linked=%d lastStatus=\"%s\"\n", isBodyLinked() ? 1 : 0, lastBodyStatus());
       else if (line.startsWith("SFX LS ")) {
         File d = SD.open(line.substring(7).c_str());
         if (!d) Serial.println(F("[SD] LS: no such dir"));
@@ -1630,6 +1674,14 @@ void loop() {
         if (clockPercent > 120) clockPercent = 120;
         Serial.printf("[ANIM] clock tempo %d%%\n", clockPercent);
       }
+      // PLANNED body link (V1.2.6, not yet wired -- see LinkManager.h): shares
+      // this SAME Serial/UART0 stream (the physical P2 "Serial Port" connector
+      // IS UART0, confirmed via the manufacturer schematic -- no second UART
+      // exists for this). Tried last, after every "SFX ..." prefix, so a bare
+      // "PING"/"PONG"/"STATUS ..." line from the body controller (or a human
+      // testing by hand) is recognized without colliding with dev commands.
+      else if (!handleLinkLine(line))
+        Serial.printf("[LINK] unrecognized line: %s\n", line.c_str());
     }
   }
   delay(5);  // LVGL's own recommendation: a small yield between timer_handler() calls

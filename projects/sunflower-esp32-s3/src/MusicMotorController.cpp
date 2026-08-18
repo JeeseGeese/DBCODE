@@ -354,6 +354,14 @@ uint32_t tunableAccelMs = MUSIC_MOTOR_ACCEL_MS;
 uint32_t tunableHoldMinMs = MUSIC_MOTOR_FAST_HOLD_MIN_MS;
 uint32_t tunableHoldMaxMs = MUSIC_MOTOR_FAST_HOLD_MAX_MS;
 uint32_t tunableDecelMs = MUSIC_MOTOR_DECEL_MS;
+// Runtime-tunable coast-before-reversal duration (see 'musicmotor
+// reversecoast <ms>' and beginReversalCoast() below) -- added for the
+// 2026-08 motor-reversal power-integrity investigation (LED/touchscreen
+// flicker during quick reversals). Defaults to the original, already-
+// physically-validated MUSIC_MOTOR_REVERSE_COAST_MS; every reversal in
+// this controller already coasted before this change, this only makes
+// the duration adjustable without a rebuild for the test ladder.
+uint32_t tunableReverseCoastMs = MUSIC_MOTOR_REVERSE_COAST_MS;
 float tunableLowThreshold = MUSIC_MOTOR_LOW_THRESHOLD;
 float tunableMediumThreshold = MUSIC_MOTOR_MEDIUM_THRESHOLD;
 float tunableHighThreshold = MUSIC_MOTOR_HIGH_THRESHOLD;
@@ -570,6 +578,23 @@ void applyPwm(MusicMotorDirection dir, uint8_t percent) {
   uint8_t duty = percentToMotorPwm(percent);
   if (dir == MusicMotorDirection::FORWARD) motorPWMForward(duty);
   else motorPWMReverse(duty);
+}
+
+// Single choke point for the brief coast every direction reversal in this
+// controller goes through (both GPIO8/GPIO9 LOW via motorPWMCoast()) before
+// resuming PWM in the new direction -- never a direct forward<->reverse
+// polarity flip under load. Every call site that begins a reversal (the
+// shared top-level pending-direction flip, and REVERSE_HIP_SHAKE's own
+// per-phase coast) calls this instead of duplicating the coast+timestamp
+// lines inline. Returns the coast-end deadline for the caller's own
+// coastEndMs-style variable (there are two: the shared one and
+// REVERSE_HIP_SHAKE's own phase-sequencing one -- kept separate since they
+// track genuinely different things, per the "don't build a complicated
+// motor state machine" guidance; only the coast mechanics are shared).
+unsigned long beginReversalCoast(unsigned long now) {
+  motorPWMCoast();
+  Serial.printf("[MOTOR] reverse coast begin deadtime=%lums\n", (unsigned long)tunableReverseCoastMs);
+  return now + tunableReverseCoastMs;
 }
 
 // Reported movement state for status/diagnostics -- surfaces the
@@ -2104,8 +2129,7 @@ bool advanceDropPhraseStepSequencer(unsigned long now) {
       applyRampTick(now);
       if ((long)(now - (rampStartMs + rampDurationMs)) < 0) return true;
       currentSpeedPercent = 0;
-      motorPWMCoast();
-      coastEndMs = now + MUSIC_MOTOR_REVERSE_COAST_MS;
+      coastEndMs = beginReversalCoast(now);
       dropPhraseTransitionPhase = DropPhraseTransitionPhase::COAST;
       return true;
     case DropPhraseTransitionPhase::COAST:
@@ -2288,8 +2312,7 @@ bool tryRequestReversal(unsigned long now, ReversalRejectReason &reason) {
   pendingDirection = (currentDirection == MusicMotorDirection::FORWARD) ? MusicMotorDirection::REVERSE
                                                                           : MusicMotorDirection::FORWARD;
   coastingForReversal = true;
-  coastEndMs = now + MUSIC_MOTOR_REVERSE_COAST_MS;
-  motorPWMCoast();  // both GPIO8/GPIO9 LOW -- never command full-forward immediately followed by full-reverse
+  coastEndMs = beginReversalCoast(now);
   currentSpeedPercent = 0;
   lastReversalMs = now;
   reason = ReversalRejectReason::NONE;
@@ -3534,8 +3557,7 @@ void enterReverseHipShake(unsigned long now, bool heavy) {
   reverseHipShakePhaseIndex = 0;
   reverseHipShakePhaseStartMs = now;
   reverseHipShakeCoasting = true;
-  reverseHipShakeCoastEndMs = now + MUSIC_MOTOR_REVERSE_COAST_MS;
-  motorPWMCoast();
+  reverseHipShakeCoastEndMs = beginReversalCoast(now);
   currentSpeedPercent = 0;
   markHipShakeStarted(now);
   Serial.printf("[MUSIC MOTOR] reverse hip shake started variant=%s originalDirection=%s\n", heavy ? "HEAVY" : "REGULAR",
@@ -3557,6 +3579,8 @@ void updateReverseHipShake(unsigned long now) {
     MusicMotorDirection phaseDir = reverseHipShakePhaseDirection(reverseHipShakePhaseIndex, reverseHipShakeOriginalDirection);
     currentSpeedPercent = reverseHipShakeTargetPercent;
     applyPwm(phaseDir, currentSpeedPercent);
+    Serial.printf("[MOTOR] reverse hip-shake phase=%u applied dir=%s target=M%u\n",
+                  (unsigned)reverseHipShakePhaseIndex, dirLetter(phaseDir), (unsigned)currentSpeedPercent);
   }
 
   if ((long)(now - reverseHipShakePhaseStartMs) < (long)reverseHipShakePhaseDurationMs) return;
@@ -3577,8 +3601,7 @@ void updateReverseHipShake(unsigned long now) {
   // Next phase: another brief coast, then drive that phase's direction.
   reverseHipShakePhaseStartMs = now;
   reverseHipShakeCoasting = true;
-  reverseHipShakeCoastEndMs = now + MUSIC_MOTOR_REVERSE_COAST_MS;
-  motorPWMCoast();
+  reverseHipShakeCoastEndMs = beginReversalCoast(now);
   currentSpeedPercent = 0;
 }
 
@@ -3722,8 +3745,7 @@ void enterSustainedDrive(unsigned long now, MusicMotorDirection direction) {
     if (direction != currentDirection) {
       pendingDirection = direction;
       coastingForReversal = true;
-      coastEndMs = now + MUSIC_MOTOR_REVERSE_COAST_MS;
-      motorPWMCoast();
+      coastEndMs = beginReversalCoast(now);
       currentSpeedPercent = 0;
       lastReversalMs = now;
     }
@@ -3815,8 +3837,7 @@ void performSustainedDriveDirectionSwitch(unsigned long now, bool wasExceptional
 
   pendingDirection = newDirection;
   coastingForReversal = true;
-  coastEndMs = now + MUSIC_MOTOR_REVERSE_COAST_MS;
-  motorPWMCoast();  // controlled coast interval -- the shared top-level tick handler flips currentDirection once it elapses
+  coastEndMs = beginReversalCoast(now);  // shared top-level tick handler flips currentDirection once it elapses
   currentSpeedPercent = 0;
   lastReversalMs = now;
   accentActive = false;
@@ -4290,6 +4311,7 @@ void initMusicMotorController() {
   tunableHoldMinMs = MUSIC_MOTOR_FAST_HOLD_MIN_MS;
   tunableHoldMaxMs = MUSIC_MOTOR_FAST_HOLD_MAX_MS;
   tunableDecelMs = MUSIC_MOTOR_DECEL_MS;
+  tunableReverseCoastMs = MUSIC_MOTOR_REVERSE_COAST_MS;
   tunableLowThreshold = MUSIC_MOTOR_LOW_THRESHOLD;
   tunableMediumThreshold = MUSIC_MOTOR_MEDIUM_THRESHOLD;
   tunableHighThreshold = MUSIC_MOTOR_HIGH_THRESHOLD;
@@ -4658,6 +4680,11 @@ void musicMotorSetAccelMs(uint32_t ms) {
   Serial.printf("[MUSIC MOTOR] Accel duration set to %lums\n", (unsigned long)ms);
 }
 
+void musicMotorSetReverseCoastMs(uint32_t ms) {
+  tunableReverseCoastMs = ms;
+  Serial.printf("[MUSIC MOTOR] Reverse coast duration set to %lums\n", (unsigned long)ms);
+}
+
 void musicMotorSetHoldMs(uint32_t ms) {
   tunableHoldMinMs = ms;
   tunableHoldMaxMs = ms;
@@ -4795,8 +4822,9 @@ void musicMotorPrintStatus() {
   Serial.printf("  Intensity thresholds: LOW=%.2f MEDIUM=%.2f HIGH=%.2f PEAK=%.2f (hysteresis %.2f)\n",
                 (double)tunableLowThreshold, (double)tunableMediumThreshold, (double)tunableHighThreshold,
                 (double)tunablePeakThreshold, (double)MUSIC_MOTOR_INTENSITY_HYSTERESIS);
-  Serial.printf("  Accel: %lums   Hold: %lu-%lums   Decel: %lums\n", (unsigned long)tunableAccelMs,
-                (unsigned long)tunableHoldMinMs, (unsigned long)tunableHoldMaxMs, (unsigned long)tunableDecelMs);
+  Serial.printf("  Accel: %lums   Hold: %lu-%lums   Decel: %lums   ReverseCoast: %lums\n", (unsigned long)tunableAccelMs,
+                (unsigned long)tunableHoldMinMs, (unsigned long)tunableHoldMaxMs, (unsigned long)tunableDecelMs,
+                (unsigned long)tunableReverseCoastMs);
   if (spinTimeManualOverride) {
     Serial.printf("  Spin profile: MANUAL OVERRIDE -- M%u for %lums\n", (unsigned)MUSIC_MOTOR_SPIN_FAST_PERCENT,
                   (unsigned long)spinTimeManualOverrideMs);

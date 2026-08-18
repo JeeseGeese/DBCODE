@@ -1002,6 +1002,8 @@ static void dispatchMusicMotorCommand(const char *args) {
     musicMotorSetBeatThreshold((float)atof(valueStr));
   } else if (nameIs("accel")) {
     musicMotorSetAccelMs((uint32_t)strtoul(valueStr, nullptr, 10));
+  } else if (nameIs("reversecoast")) {
+    musicMotorSetReverseCoastMs((uint32_t)strtoul(valueStr, nullptr, 10));
   } else if (nameIs("hold")) {
     musicMotorSetHoldMs((uint32_t)strtoul(valueStr, nullptr, 10));
   } else if (nameIs("decel")) {
@@ -1033,7 +1035,7 @@ static void dispatchMusicMotorCommand(const char *args) {
   } else {
     Serial.printf(
         "[CMD] Unknown 'musicmotor' subcommand '%s' -- try: on|off|status|intensity|motion|summary|test|test stop|spin|"
-        "slow|fast|hitthreshold|beatthreshold|accel|hold|decel|lowthreshold|mediumthreshold|highthreshold|peakthreshold "
+        "slow|fast|hitthreshold|beatthreshold|accel|reversecoast|hold|decel|lowthreshold|mediumthreshold|highthreshold|peakthreshold "
         "(alias: bandpeak)|spintime|spincooldown|rotationhold|switchchance|switchcooldown|switchlimit|debug "
         "on|off|status|dropdetect on|off|dynamics status|quietmotion on|off\n",
         args);

@@ -21,15 +21,22 @@ void startAutoShowcase(unsigned long now) {
   effectStartMs = now;
   transitioning = false;
   resetBaseEffectState(effectAt(currentIndex), now);
+  Serial.printf("[AUTO_SHOWCASE] start index=0 (%s)\n", BASE_EFFECT_NAMES[(uint8_t)effectAt(currentIndex)]);
 }
 
-void stopAutoShowcase() { transitioning = false; }
+void stopAutoShowcase() {
+  transitioning = false;
+  Serial.println(F("[AUTO_SHOWCASE] stop"));
+}
 
 static void beginTransitionToNext(unsigned long now) {
   nextIndex = (currentIndex + 1) % NUM_REAL_BASE_EFFECTS;
   resetBaseEffectState(effectAt(nextIndex), now);
   transitioning = true;
   transitionStartMs = now;
+  Serial.printf("[AUTO_SHOWCASE] transition begin: idx %u(%s) -> %u(%s)\n", currentIndex,
+                BASE_EFFECT_NAMES[(uint8_t)effectAt(currentIndex)], nextIndex,
+                BASE_EFFECT_NAMES[(uint8_t)effectAt(nextIndex)]);
 }
 
 void updateAutoShowcase(unsigned long now) {
@@ -41,6 +48,8 @@ void updateAutoShowcase(unsigned long now) {
     currentIndex = nextIndex;
     effectStartMs = now;
     transitioning = false;
+    Serial.printf("[AUTO_SHOWCASE] transition complete: now idx %u(%s)\n", currentIndex,
+                  BASE_EFFECT_NAMES[(uint8_t)effectAt(currentIndex)]);
   }
 }
 

@@ -231,6 +231,12 @@ void musicMotorSetBeatThreshold(float delta);          // 'musicmotor beatthresh
 void musicMotorSetAccelMs(uint32_t ms);                // 'musicmotor accel <ms>'
 void musicMotorSetHoldMs(uint32_t ms);                 // 'musicmotor hold <ms>' (fixes both min/max to this value)
 void musicMotorSetDecelMs(uint32_t ms);                // 'musicmotor decel <ms>'
+// 'musicmotor reversecoast <ms>' -- coast-before-reversal dead-time (both
+// GPIO8/GPIO9 LOW) every direction reversal in this controller already
+// goes through; runtime-tunable for the 2026-08 motor-reversal power-
+// integrity test ladder (5/10/15/20ms vs. the physically-validated 40ms
+// default). See MusicMotorController.cpp's beginReversalCoast().
+void musicMotorSetReverseCoastMs(uint32_t ms);
 
 void musicMotorSetLowThreshold(float value);           // 'musicmotor lowthreshold <value>'
 void musicMotorSetMediumThreshold(float value);        // 'musicmotor mediumthreshold <value>'

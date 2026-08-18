@@ -1203,6 +1203,15 @@ void updateControls(unsigned long now) {
 }
 
 BaseEffect getCurrentBaseEffect() { return currentBaseEffect; }
+
+// See Controls.h for the full contract. Bounds-checked defensively even
+// though LinkManager's own nameToBaseEffect() lookup already only ever
+// resolves one of the real names -- never trust a cross-module caller's
+// range without a local check too.
+void requestBaseEffect(BaseEffect effect) {
+  if ((uint8_t)effect >= NUM_BASE_EFFECTS) return;
+  setBaseEffect(effect);
+}
 AudioOverlay getCurrentAudioOverlay() { return audioOverlayEnabled ? selectedOverlayMode : AudioOverlay::OFF; }
 AudioOverlay getSelectedOverlayMode() { return selectedOverlayMode; }
 bool isAudioOverlayEnabled() { return audioOverlayEnabled; }

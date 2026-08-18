@@ -38,6 +38,18 @@ bool isSerialLinePending();
 
 BaseEffect getCurrentBaseEffect();
 
+// Exported setter for LinkManager (touchscreen LED_MODE requests) -- the
+// SAME canonical transition the physical Mode button's advanceBaseEffect()
+// ultimately calls (Controls.cpp's file-local setBaseEffect()), just
+// reachable from outside this file. Deliberately does NOT also advance
+// the audio overlay the way the physical single-click Mode button does --
+// direct effect selection is an intentional touchscreen enhancement, and
+// BaseEffect/overlay are separate states (see the physical Mode button's
+// own doc comment). Both interfaces still share the one canonical
+// currentBaseEffect -- a touchscreen selection is immediately visible to
+// the next physical Mode-button press's own advanceBaseEffect() cycling.
+void requestBaseEffect(BaseEffect effect);
+
 // getCurrentAudioOverlay() returns the EFFECTIVE overlay for rendering:
 // selectedOverlayMode when enabled, AudioOverlay::OFF when disabled. The
 // selected mode and the enabled flag are independent -- see

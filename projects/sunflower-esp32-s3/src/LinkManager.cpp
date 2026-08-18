@@ -37,31 +37,28 @@ size_t lineLen = 0;
 // the very first loop() tick sends an initial STATE line.
 bool lastPushedLightsOn = true;
 bool everPushed = false;
+BaseEffect lastPushedMode = BaseEffect::COUNT;  // never a real value -- forces an initial push
+bool modeEverPushed = false;
 
-// Mirrors the enum names in LedEffects.h's BaseEffect verbatim (Phase 6:
-// "use the terminology/state model already present in the body firmware
-// wherever possible") -- kept local to this file rather than added to
-// LedEffects.h, since it exists purely to serialize state for the link,
-// not as a general-purpose utility.
-const char *baseEffectName(BaseEffect e) {
-  switch (e) {
-    case BaseEffect::PETAL_BREATHE: return "PETAL_BREATHE";
-    case BaseEffect::COLOR_WAVE: return "COLOR_WAVE";
-    case BaseEffect::SUNSET_SPIN: return "SUNSET_SPIN";
-    case BaseEffect::RAINBOW_FLOW: return "RAINBOW_FLOW";
-    case BaseEffect::SPARKLE_BLOOM: return "SPARKLE_BLOOM";
-    case BaseEffect::FIREFLY_GARDEN: return "FIREFLY_GARDEN";
-    case BaseEffect::AURORA: return "AURORA";
-    case BaseEffect::SOLAR_FLARE: return "SOLAR_FLARE";
-    case BaseEffect::AUTO_SHOWCASE: return "AUTO_SHOWCASE";
-    default: return "UNKNOWN";
+// Uses LedEffects.h's own BASE_EFFECT_NAMES[NUM_BASE_EFFECTS] directly --
+// the exact canonical name table, not a second hand-maintained copy (it
+// stays correct automatically if effects are ever added/renamed).
+// Bounded: only matches one of the NUM_BASE_EFFECTS real entries, never
+// an arbitrary string into an unsafe lookup.
+bool nameToBaseEffect(const char *name, BaseEffect *out) {
+  for (uint8_t i = 0; i < NUM_BASE_EFFECTS; i++) {
+    if (strcmp(name, BASE_EFFECT_NAMES[i]) == 0) {
+      *out = (BaseEffect)i;
+      return true;
+    }
   }
+  return false;
 }
 
 void sendStatus() {
   char msg[112];
   snprintf(msg, sizeof(msg), "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_MODE=%d BRIGHTNESS=%u\n",
-           isMuted() ? 0 : 1, baseEffectName(getCurrentBaseEffect()), isMuted() ? 1 : 0,
+           isMuted() ? 0 : 1, BASE_EFFECT_NAMES[(uint8_t)getCurrentBaseEffect()], isMuted() ? 1 : 0,
            isUserAudioModeEnabled() ? 1 : 0, (unsigned)getBrightnessPercent());
   Serial1.print(msg);
   Serial.printf("[LINK] TX %s", msg);  // msg already ends in \n
@@ -73,6 +70,15 @@ void sendBodyLightsState() {
   Serial.printf("[LINK] STATE BODY_LIGHTS %s\n", on ? "ON" : "OFF");
   lastPushedLightsOn = on;
   everPushed = true;
+}
+
+void sendLedModeState() {
+  BaseEffect e = getCurrentBaseEffect();
+  const char *name = BASE_EFFECT_NAMES[(uint8_t)e];
+  Serial1.printf("STATE LED_MODE %s\n", name);
+  Serial.printf("[LINK] STATE LED_MODE %s\n", name);
+  lastPushedMode = e;
+  modeEverPushed = true;
 }
 
 void handleLine(const char *line) {
@@ -95,6 +101,15 @@ void handleLine(const char *line) {
     Serial.printf("[LINK] RX %s\n", line);
     Serial1.print(F("ERR unrecognized BODY_LIGHTS argument\n"));
     Serial.println(F("[LINK] TX ERR unrecognized BODY_LIGHTS argument"));
+  } else if (strncmp(line, "LED_MODE ", 9) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    BaseEffect requested;
+    if (nameToBaseEffect(line + 9, &requested)) {
+      requestBaseEffect(requested);  // same canonical path advanceBaseEffect() uses; STATE push handled below
+    } else {
+      Serial1.print(F("ERR LED_MODE UNKNOWN\n"));
+      Serial.println(F("[LINK] TX ERR LED_MODE UNKNOWN"));
+    }
   } else if (line[0] != '\0') {
     Serial.printf("[LINK] RX (unrecognized) %s\n", line);
   }
@@ -129,5 +144,10 @@ void updateLinkManager(unsigned long nowMs) {
   // or a BODY_LIGHTS command just applied above) -- so a stale touchscreen
   // toggle never lingers, regardless of what changed the real state.
   if (!everPushed || (!isMuted()) != lastPushedLightsOn) sendBodyLightsState();
+  // Same principle for LED mode: physical Mode button (single or double
+  // press), AUTO_SHOWCASE's own internal rotation, or a touchscreen
+  // LED_MODE request -- whichever changed currentBaseEffect, this is the
+  // one path that notices and pushes STATE LED_MODE.
+  if (!modeEverPushed || getCurrentBaseEffect() != lastPushedMode) sendLedModeState();
   (void)nowMs;
 }

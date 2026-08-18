@@ -104,5 +104,20 @@ uint8_t getBrightnessIndex();
 uint8_t getBrightnessRaw();
 uint8_t getBrightnessPercent();
 
+// Exported setter for LinkManager (touchscreen BODY_BRIGHTNESS requests) --
+// mutates the SAME currentBrightnessPercent value the physical Brightness
+// button's brightnessUp()/serial brightnessDown() read and advance from,
+// so a touchscreen precision value (e.g. 63%) and the next physical
+// button press share one canonical brightness: the button always jumps
+// to the next/previous of the 9 presets RELATIVE TO WHATEVER THIS SET
+// LAST, not a stale index. Accepts any value in the closed range
+// [BRIGHTNESS_PERCENTS[0], BRIGHTNESS_PERCENTS[NUM_BRIGHTNESS_LEVELS-1]]
+// (3-100) -- intermediate values are the intentional touchscreen-only
+// enhancement (precision slider vs. the button's 9-step cycle), not an
+// error. Returns false (no state change, reject rather than silently
+// clamp) only for a value outside that range. Independent of mute/Body
+// Lights/Audio Mode/BaseEffect -- touches only the brightness value.
+bool setBrightnessPercent(uint8_t pct);
+
 // Full system status dump ('status' serial command).
 void printStatus();

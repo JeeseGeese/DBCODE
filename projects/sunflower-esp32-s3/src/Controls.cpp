@@ -34,7 +34,19 @@ static BaseEffect lastNormalBaseEffect = BaseEffect::PETAL_BREATHE;
 static AudioOverlay selectedOverlayMode = AudioOverlay::PULSE;
 static bool audioOverlayEnabled = false;
 static bool muted = false;
-static uint8_t brightnessIndex = DEFAULT_BRIGHTNESS_INDEX;
+// Current body LED brightness, stored as a PERCENTAGE (3-100) rather than
+// an index into BRIGHTNESS_PERCENTS -- generalized so the touchscreen can
+// set any intermediate value (e.g. 63%) while the physical Brightness
+// button still cycles the 9 canonical presets, both against this ONE
+// value (see brightnessUp()/brightnessDown()/setBrightnessPercent()
+// below -- no separate preset-index state exists anywhere anymore).
+static uint8_t currentBrightnessPercent = BRIGHTNESS_PERCENTS[DEFAULT_BRIGHTNESS_INDEX];
+
+// Config.h's own documented relationship ("raw = round(percent * 255 /
+// 100)") -- verified to reproduce all 9 BRIGHTNESS_RAW entries exactly
+// from BRIGHTNESS_PERCENTS, so it's authoritative for any percentage in
+// between too, not just the 9 presets.
+static uint8_t percentToRaw(uint8_t pct) { return (uint8_t)(((uint16_t)pct * 255 + 50) / 100); }
 
 // --- Button debounce state (same edge-triggered pattern as the original firmware) ---
 struct DebouncedButton {
@@ -325,14 +337,31 @@ void setMuted(bool value) {
   Serial.println(muted ? F("[MUTE] ON") : F("[MUTE] OFF"));
 }
 
+// Advances to the smallest canonical preset STRICTLY GREATER than the
+// CURRENT ACTUAL brightness (which may be a touchscreen-set intermediate
+// value, not a preset) -- wraps to the first preset (3%) if already at or
+// above the top one. This is why a touchscreen value of e.g. 63% makes
+// the next physical press land on 68% (not a stale button-cycle index):
+// there is no button-side position separate from currentBrightnessPercent.
 static void brightnessUp() {
-  brightnessIndex = (brightnessIndex + 1) % NUM_BRIGHTNESS_LEVELS;
-  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", BRIGHTNESS_PERCENTS[brightnessIndex], BRIGHTNESS_RAW[brightnessIndex]);
+  uint8_t next = BRIGHTNESS_PERCENTS[0];
+  for (uint8_t i = 0; i < NUM_BRIGHTNESS_LEVELS; i++) {
+    if (BRIGHTNESS_PERCENTS[i] > currentBrightnessPercent) { next = BRIGHTNESS_PERCENTS[i]; break; }
+  }
+  currentBrightnessPercent = next;
+  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
 }
 
+// Mirror of brightnessUp(): largest preset STRICTLY LESS than the current
+// actual value, wrapping to the last preset (100%) if already at or below
+// the bottom one.
 static void brightnessDown() {
-  brightnessIndex = (brightnessIndex == 0) ? (NUM_BRIGHTNESS_LEVELS - 1) : (brightnessIndex - 1);
-  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", BRIGHTNESS_PERCENTS[brightnessIndex], BRIGHTNESS_RAW[brightnessIndex]);
+  uint8_t prev = BRIGHTNESS_PERCENTS[NUM_BRIGHTNESS_LEVELS - 1];
+  for (int i = NUM_BRIGHTNESS_LEVELS - 1; i >= 0; i--) {
+    if (BRIGHTNESS_PERCENTS[i] < currentBrightnessPercent) { prev = BRIGHTNESS_PERCENTS[i]; break; }
+  }
+  currentBrightnessPercent = prev;
+  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
 }
 
 // ============================================================================
@@ -561,7 +590,7 @@ void printStatus() {
     Serial.printf("  autoShowcaseCurrentEffect=%s\n", BASE_EFFECT_NAMES[(uint8_t)getAutoShowcaseCurrentEffect()]);
     Serial.printf("  autoShowcaseMsRemaining=%lu\n", (unsigned long)getAutoShowcaseMsRemaining(now));
   }
-  Serial.printf("  brightness=%d%% raw=%d\n", BRIGHTNESS_PERCENTS[brightnessIndex], BRIGHTNESS_RAW[brightnessIndex]);
+  Serial.printf("  brightness=%d%% raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
   Serial.printf("  mute=%s\n", muted ? "ON" : "OFF");
   Serial.printf("  rms=%.0f normalized=%.3f envelope=%.3f noiseFloor=%.0f\n", f.rms, f.normalized, f.envelope,
                 getNoiseFloorEstimate());
@@ -1187,7 +1216,7 @@ void initControls() {
   resetAudioOverlayState(selectedOverlayMode, millis());
   Serial.printf("[AUDIO] Selected audio overlay: %s\n", AUDIO_OVERLAY_NAMES[(uint8_t)selectedOverlayMode]);
   Serial.printf("[AUDIO] Audio overlay enabled: %s\n", audioOverlayEnabled ? "YES" : "NO");
-  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", BRIGHTNESS_PERCENTS[brightnessIndex], BRIGHTNESS_RAW[brightnessIndex]);
+  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
   printHelp();
 }
 
@@ -1216,6 +1245,27 @@ AudioOverlay getCurrentAudioOverlay() { return audioOverlayEnabled ? selectedOve
 AudioOverlay getSelectedOverlayMode() { return selectedOverlayMode; }
 bool isAudioOverlayEnabled() { return audioOverlayEnabled; }
 bool isMuted() { return muted; }
-uint8_t getBrightnessIndex() { return brightnessIndex; }
-uint8_t getBrightnessRaw() { return BRIGHTNESS_RAW[brightnessIndex]; }
-uint8_t getBrightnessPercent() { return BRIGHTNESS_PERCENTS[brightnessIndex]; }
+// Best-effort only -- there is no single "index" once brightness can be
+// an arbitrary touchscreen-set percentage; returns the nearest preset's
+// index for any callers that still want a coarse bucket (none currently
+// do -- kept for interface stability). Never used to derive raw/percent.
+uint8_t getBrightnessIndex() {
+  uint8_t best = 0;
+  int bestDiff = 256;
+  for (uint8_t i = 0; i < NUM_BRIGHTNESS_LEVELS; i++) {
+    int diff = abs((int)BRIGHTNESS_PERCENTS[i] - (int)currentBrightnessPercent);
+    if (diff < bestDiff) { bestDiff = diff; best = i; }
+  }
+  return best;
+}
+uint8_t getBrightnessRaw() { return percentToRaw(currentBrightnessPercent); }
+uint8_t getBrightnessPercent() { return currentBrightnessPercent; }
+
+// See Controls.h for the full contract.
+bool setBrightnessPercent(uint8_t pct) {
+  if (pct < BRIGHTNESS_PERCENTS[0] || pct > BRIGHTNESS_PERCENTS[NUM_BRIGHTNESS_LEVELS - 1]) return false;
+  if (currentBrightnessPercent == pct) return true;  // idempotent no-op, still a valid request
+  currentBrightnessPercent = pct;
+  Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
+  return true;
+}

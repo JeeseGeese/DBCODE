@@ -39,6 +39,24 @@ bool lastPushedLightsOn = true;
 bool everPushed = false;
 BaseEffect lastPushedMode = BaseEffect::COUNT;  // never a real value -- forces an initial push
 bool modeEverPushed = false;
+uint16_t lastPushedBrightness = 0xFFFF;  // never a real percent (0-100) -- forces an initial push
+bool brightnessEverPushed = false;
+
+// Bounded, explicit-reject parse of a 1-3 digit percentage (no atoi/strtol
+// on unbounded/untrusted input) -- true only for a well-formed, in-range
+// (per BRIGHTNESS_PERCENTS[0]..[NUM_BRIGHTNESS_LEVELS-1]) integer with no
+// trailing garbage.
+bool parsePercent(const char *s, uint8_t *out) {
+  if (!*s) return false;
+  uint16_t v = 0;
+  for (int i = 0; s[i]; i++) {
+    if (i >= 3 || s[i] < '0' || s[i] > '9') return false;  // reject non-digits or overlong input
+    v = v * 10 + (s[i] - '0');
+  }
+  if (v < BRIGHTNESS_PERCENTS[0] || v > BRIGHTNESS_PERCENTS[NUM_BRIGHTNESS_LEVELS - 1]) return false;
+  *out = (uint8_t)v;
+  return true;
+}
 
 // Uses LedEffects.h's own BASE_EFFECT_NAMES[NUM_BASE_EFFECTS] directly --
 // the exact canonical name table, not a second hand-maintained copy (it
@@ -81,6 +99,14 @@ void sendLedModeState() {
   modeEverPushed = true;
 }
 
+void sendBrightnessState() {
+  uint8_t pct = getBrightnessPercent();
+  Serial1.printf("STATE BRIGHTNESS %u\n", (unsigned)pct);
+  Serial.printf("[LINK] STATE BRIGHTNESS %u\n", (unsigned)pct);
+  lastPushedBrightness = pct;
+  brightnessEverPushed = true;
+}
+
 void handleLine(const char *line) {
   if (strcmp(line, "PING") == 0) {
     Serial.println(F("[LINK] RX PING"));
@@ -109,6 +135,15 @@ void handleLine(const char *line) {
     } else {
       Serial1.print(F("ERR LED_MODE UNKNOWN\n"));
       Serial.println(F("[LINK] TX ERR LED_MODE UNKNOWN"));
+    }
+  } else if (strncmp(line, "BODY_BRIGHTNESS ", 16) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    uint8_t pct;
+    if (parsePercent(line + 16, &pct) && setBrightnessPercent(pct)) {
+      // STATE push handled below, same single-path pattern as Body Lights/LED Mode
+    } else {
+      Serial1.print(F("ERR BRIGHTNESS INVALID\n"));
+      Serial.println(F("[LINK] TX ERR BRIGHTNESS INVALID"));
     }
   } else if (line[0] != '\0') {
     Serial.printf("[LINK] RX (unrecognized) %s\n", line);
@@ -149,5 +184,10 @@ void updateLinkManager(unsigned long nowMs) {
   // LED_MODE request -- whichever changed currentBaseEffect, this is the
   // one path that notices and pushes STATE LED_MODE.
   if (!modeEverPushed || getCurrentBaseEffect() != lastPushedMode) sendLedModeState();
+  // Same principle for brightness: physical Brightness button (forward or
+  // serial-only backward), or a touchscreen BODY_BRIGHTNESS request --
+  // whichever changed the value, this is the one path that notices and
+  // pushes STATE BRIGHTNESS.
+  if (!brightnessEverPushed || getBrightnessPercent() != lastPushedBrightness) sendBrightnessState();
   (void)nowMs;
 }

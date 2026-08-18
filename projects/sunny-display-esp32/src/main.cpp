@@ -757,7 +757,6 @@ struct CardChoiceGroup {
   lv_obj_t *cards[3];
   int selected;
 };
-CardChoiceGroup ledModeGroup = {};
 CardChoiceGroup backgroundGroup = {};  // Diag's Light/Dark/Party picker -- mirrors currentThemeMode
 
 void styleChoiceCard(lv_obj_t *card, bool active) {
@@ -1162,6 +1161,85 @@ void syncBodyLightsToggle() {
   else lv_obj_clear_state(bodyLightsToggle, LV_STATE_CHECKED);
 }
 
+// Real LED Mode picker -- all 9 of the body's canonical BaseEffect
+// values (verified against Sunny body firmware, not guessed; PARTY is a
+// DISPLAY theme in Diag, an entirely separate system from these body LED
+// effects -- do not confuse the two). Wire names must match the body's
+// BASE_EFFECT_NAMES exactly. A 3x3 grid of the same card visual language
+// as makeCardChoiceRow's styleChoiceCard(), since 9 items no longer fit
+// one row -- the existing Status page already scrolls.
+constexpr int NUM_LED_MODES = 9;
+struct LedModeEntry { const char *wireName; const char *label; };
+constexpr LedModeEntry LED_MODE_TABLE[NUM_LED_MODES] = {
+    {"PETAL_BREATHE", "Petal Breathe"}, {"COLOR_WAVE", "Color Wave"},   {"SUNSET_SPIN", "Sunset Spin"},
+    {"RAINBOW_FLOW", "Rainbow Flow"},   {"SPARKLE_BLOOM", "Sparkle Bloom"}, {"FIREFLY_GARDEN", "Firefly Garden"},
+    {"AURORA", "Aurora"},               {"SOLAR_FLARE", "Solar Flare"}, {"AUTO_SHOWCASE", "Auto Showcase"},
+};
+lv_obj_t *ledModeCards[NUM_LED_MODES] = {};
+
+void ledModeCardEvent(lv_event_t *e) {
+  int idx = (int)(intptr_t)lv_event_get_user_data(e);
+  sendLedModeCommand(LED_MODE_TABLE[idx].wireName);  // body is authoritative; highlight moves only on confirmed STATE
+}
+
+void makeLedModeGrid(lv_obj_t *panel) {
+  for (int row = 0; row < 3; row++) {
+    lv_obj_t *r = lv_obj_create(panel);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_width(r, lv_pct(100));
+    lv_obj_set_height(r, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    for (int col = 0; col < 3; col++) {
+      int idx = row * 3 + col;
+      lv_obj_t *card = lv_obj_create(r);
+      lv_obj_remove_style_all(card);
+      lv_obj_set_size(card, 90, LV_SIZE_CONTENT);
+      lv_obj_set_style_radius(card, 10, 0);
+      lv_obj_set_style_pad_all(card, 7, 0);
+      lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+      styleChoiceCard(card, false);  // real highlight arrives via syncLedModeGrid()
+      makeLabel(card, LED_MODE_TABLE[idx].label, COL_CHARCOAL);
+      ledModeCards[idx] = card;
+      lv_obj_add_event_cb(card, ledModeCardEvent, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    }
+  }
+}
+
+// Cheap no-op when unchanged -- only re-styles the 9 cards on a real
+// confirmed mode change, called every loop() tick like syncBodyLightsToggle().
+// The single place a body-confirmed LED_MODE value becomes a highlight --
+// both GET_STATUS/STATUS's LED_MODE= field and unsolicited STATE LED_MODE
+// pushes flow through this same currentLedMode() value, so there is only
+// ever one authoritative confirmed-selection path (matches
+// syncBodyLightsToggle()'s design). Validates against the real 9-entry
+// LED_MODE_TABLE before touching any card -- an unrecognized value (bad
+// parse, corrupted line, future firmware drift) is logged and the last
+// GOOD highlight is left exactly as it was, never silently reset to mode
+// 0 or blanked.
+void syncLedModeGrid() {
+  if (!ledModeKnown()) return;
+  static char lastSynced[16] = "";
+  const char *confirmed = currentLedMode();
+  if (strcmp(lastSynced, confirmed) == 0) return;
+  int matchIdx = -1;
+  for (int i = 0; i < NUM_LED_MODES; i++)
+    if (strcmp(LED_MODE_TABLE[i].wireName, confirmed) == 0) matchIdx = i;
+  if (matchIdx < 0) {
+    Serial.printf("[UI] LED_MODE unrecognized value \"%s\" -- keeping last confirmed highlight\n", confirmed);
+    return;  // do NOT update lastSynced -- retry classifying this same value if it recurs
+  }
+  snprintf(lastSynced, sizeof(lastSynced), "%s", confirmed);
+  Serial.printf("[UI] LED_MODE confirmed=%s\n", confirmed);
+  for (int i = 0; i < NUM_LED_MODES; i++) {
+    if (!ledModeCards[i]) continue;
+    styleChoiceCard(ledModeCards[i], i == matchIdx);
+    if (i == matchIdx) Serial.printf("[UI] highlight=%s\n", LED_MODE_TABLE[i].label);
+  }
+}
+
 // "Label + value, slider underneath" -- SunnySlider (mock local values).
 void makeSliderRow(lv_obj_t *panel, const char *label, int value, int min, int max) {
   lv_obj_t *row = lv_obj_create(panel);
@@ -1273,9 +1351,7 @@ void buildStatusScreen() {
 
   lv_obj_t *ledModes = makePanel(content);
   makeLabel(ledModes, "LED Modes", COL_CHARCOAL);
-  static const char *modeTitles[3] = {"Party", "Rainbow", "Sparkle"};
-  static const char *modeCaptions[3] = {nullptr, nullptr, nullptr};
-  makeCardChoiceRow(ledModes, &ledModeGroup, modeTitles, modeCaptions, 0);
+  makeLedModeGrid(ledModes);
   makeSliderRow(ledModes, "Body Light Brightness", 20, 5, 100);
 
   lv_obj_t *microphone = makePanel(content);
@@ -1630,6 +1706,7 @@ void loop() {
   updateActiveScreen();
   updateLinkManager(now);
   syncBodyLightsToggle();  // cheap no-op when unchanged; only touches LVGL state on a real confirmed change
+  syncLedModeGrid();       // same principle for the 9-mode LED picker
 
   // Development serial services: SD file provisioning ("SFX PUT ...")
   // and remote animation triggers ("SFX ANIM ...") so playback can be

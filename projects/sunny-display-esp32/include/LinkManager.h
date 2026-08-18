@@ -43,8 +43,12 @@
 //   GET_STATUS                    -> STATUS BODY_LIGHTS=<0|1> LED_MODE=...
 //                                     MUTED=... AUDIO_MODE=... BRIGHTNESS=...
 //   BODY_LIGHTS ON | BODY_LIGHTS OFF -> STATE BODY_LIGHTS ON|OFF
-//     (body also sends STATE BODY_LIGHTS unsolicited whenever the real
-//     state changes for ANY reason, e.g. the physical mute button)
+//   LED_MODE <NAME>               -> STATE LED_MODE <NAME>
+//     (NAME is one of the body's 9 canonical BaseEffect names verbatim --
+//     PETAL_BREATHE/COLOR_WAVE/SUNSET_SPIN/RAINBOW_FLOW/SPARKLE_BLOOM/
+//     FIREFLY_GARDEN/AURORA/SOLAR_FLARE/AUTO_SHOWCASE. Body also sends
+//     STATE BODY_LIGHTS/STATE LED_MODE unsolicited whenever the real
+//     state changes for ANY reason, e.g. a physical button.)
 //   (invalid request)             -> ERR <reason>
 
 // One-time announce + initial GET_STATUS attempt. Call once from
@@ -88,6 +92,19 @@ bool isBodyLinked();
 // bodyLightsKnown() is true.
 bool isBodyLightsOn();
 bool bodyLightsKnown();
+
+// Sends "LED_MODE <name>\n" (name must be one of the 9 canonical
+// BaseEffect names -- see the protocol comment above). Logs
+// "[LINK] TX LED_MODE <name>". Does NOT optimistically update
+// currentLedMode() -- waits for the body's STATE reply, same as
+// sendBodyLightsCommand().
+void sendLedModeCommand(const char *name);
+
+// The body's last CONFIRMED LED mode (canonical name, e.g. "AURORA"),
+// from a STATUS or STATE reply -- never from an unconfirmed request.
+// Empty string if ledModeKnown() is false.
+const char *currentLedMode();
+bool ledModeKnown();
 
 // Last-known full raw status line verbatim after "STATUS " (e.g.
 // "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0

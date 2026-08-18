@@ -15,6 +15,8 @@ uint32_t lastHeartbeatMs = 0;
 char lastStatus[96] = "";
 bool bodyLightsOn = false;
 bool bodyLightsIsKnown = false;
+char ledMode[16] = "";
+bool ledModeIsKnown = false;
 
 void markLinked() {
   linkEverSeen = true;
@@ -30,6 +32,21 @@ void parseBodyLightsField(const String &statusRest) {
   char c = statusRest[idx + 12];
   bodyLightsOn = (c == '1');
   bodyLightsIsKnown = true;
+}
+
+// Extracts "LED_MODE=<NAME>" (terminated by the next space or end of
+// string) from a STATUS payload. Absent field leaves cached state
+// untouched rather than guessing.
+void parseLedModeField(const String &statusRest) {
+  int idx = statusRest.indexOf("LED_MODE=");
+  if (idx < 0) return;
+  int start = idx + 9;
+  int end = statusRest.indexOf(' ', start);
+  if (end < 0) end = statusRest.length();
+  String name = statusRest.substring(start, end);
+  snprintf(ledMode, sizeof(ledMode), "%s", name.c_str());
+  ledModeIsKnown = true;
+  Serial.printf("[UI] status sync LED_MODE=%s\n", ledMode);
 }
 }  // namespace
 
@@ -63,6 +80,7 @@ bool handleLinkLine(const String &line) {
     Serial.printf("[LINK] RX STATUS %s\n", rest.c_str());
     snprintf(lastStatus, sizeof(lastStatus), "%s", rest.c_str());
     parseBodyLightsField(rest);
+    parseLedModeField(rest);
     markLinked();
     return true;
   }
@@ -70,6 +88,20 @@ bool handleLinkLine(const String &line) {
     bodyLightsOn = line.endsWith("ON");
     bodyLightsIsKnown = true;
     Serial.printf("[LINK] RX STATE BODY_LIGHTS %s\n", bodyLightsOn ? "ON" : "OFF");
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("STATE LED_MODE ")) {
+    // "STATE LED_MODE " is exactly 15 chars (verified: S-T-A-T-E,sp,
+    // L-E-D-_-M-O-D-E,sp = 5+1+8+1) -- substring(16) previously chopped
+    // the mode name's first letter (e.g. "AURORA" -> "URORA"), so it
+    // never matched any of the 9 canonical names and no card ever
+    // highlighted, even though the body-confirmed state itself was
+    // correct. Root cause of the "LEDs change but nothing highlights" bug.
+    String name = line.substring(15);
+    snprintf(ledMode, sizeof(ledMode), "%s", name.c_str());
+    ledModeIsKnown = true;
+    Serial.printf("[LINK] RX STATE LED_MODE %s\n", ledMode);
     markLinked();
     return true;
   }
@@ -96,9 +128,17 @@ void sendBodyLightsCommand(bool on) {
   Serial.printf("[LINK] TX BODY_LIGHTS %s\n", on ? "ON" : "OFF");
 }
 
+void sendLedModeCommand(const char *name) {
+  Serial.printf("LED_MODE %s\n", name);
+  Serial.printf("[LINK] TX LED_MODE %s\n", name);
+}
+
 bool isBodyLinked() { return linkEverSeen && (millis() - lastRxMs) < LINK_TIMEOUT_MS; }
 
 bool isBodyLightsOn() { return bodyLightsOn; }
 bool bodyLightsKnown() { return bodyLightsIsKnown; }
+
+const char *currentLedMode() { return ledMode; }
+bool ledModeKnown() { return ledModeIsKnown; }
 
 const char *lastBodyStatus() { return lastStatus; }

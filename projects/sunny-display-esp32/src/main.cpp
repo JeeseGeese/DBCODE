@@ -68,6 +68,17 @@ constexpr uint32_t COL_GREEN = 0x63B857;
 
 constexpr int HEADER_H = 146;  // logo-free full-width header at top of screen; content y 146..240
 
+// Status/Diag ONLY (Home's HEADER_H/stage geometry above is untouched).
+// Measured, not guessed: NAV_BAR_Y(94)+NAV_BAR_H(5)=99, the already-
+// validated bottom of the stage-beam/nav indicator row -- see
+// NAV_BAR_Y's own definition below. The white settings panel's content
+// viewport starts here instead of at HEADER_H(146), reclaiming the
+// ~46px gap between the beam and the old panel top; the still-146px-tall
+// header image (potato banner included, unchanged/unmoved/unshrunk)
+// keeps rendering ON TOP of that reclaimed region -- see
+// buildStageScreen()'s z-order comment for how.
+constexpr int STATUS_DIAG_CONTENT_TOP_Y = 100;
+
 lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
 lv_obj_t *diagScreen = nullptr;
@@ -1051,8 +1062,29 @@ void buildHomeScreen() {
 }
 
 // ---- Shared scaffold for Status/Diag: cream screen, the stage/nav header
-// image at the SAME position/scale as Home, the frozen nav hitboxes, and a
+// art at the SAME position/scale as Home, the frozen nav hitboxes, and a
 // vertically scrollable content region below the header. ----
+// Layer order (back to front): screen bg (cream) -> hanging-banner tails
+// (a clipped window onto sunny_header_image rows
+// STATUS_DIAG_CONTENT_TOP_Y..HEADER_H-1 -- verified by
+// assets/reference/inspect_header.js that the ONLY opaque content in that
+// row band is the two potato banners) -> content (white settings panel,
+// extends up behind the banners and crops them wherever it's opaque) ->
+// beam/truss/nav art (a second clipped window onto the SAME image, rows
+// 0..STATUS_DIAG_CONTENT_TOP_Y-1 -- never actually overlaps content since
+// content starts at STATUS_DIAG_CONTENT_TOP_Y, so this is visually
+// unchanged from before) -> nav hitboxes (top input layer).
+//
+// Both bands reuse the ONE existing sunny_header_image resource (an
+// oversized child image inside a clipping container, vertically offset so
+// only the desired row range shows through) rather than a second image
+// asset -- LVGL objects clip their children to their own bounds by
+// default (the same mechanism `content` already relies on for scrolling),
+// so this needs zero new flash and no pixel data is duplicated or edited.
+// Home's own header usage (sunny_header_image, homeHeaderImage) is
+// untouched. Same creation-order-is-z-order lesson as the stage-power-on
+// Sunny-clipping bug, applied at screen-build time since this hierarchy
+// is static.
 lv_obj_t *buildStageScreen(lv_obj_t **contentOut) {
   lv_obj_t *screen = lv_obj_create(nullptr);
   lv_obj_remove_style_all(screen);
@@ -1060,14 +1092,19 @@ lv_obj_t *buildStageScreen(lv_obj_t **contentOut) {
   lv_obj_set_style_bg_color(screen, lv_color_hex(COL_CREAM), 0);
   lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
 
-  lv_obj_t *header = lv_image_create(screen);
-  lv_image_set_src(header, &sunny_header_image);
-  lv_obj_set_pos(header, 0, 0);
+  lv_obj_t *bannerClip = lv_obj_create(screen);
+  lv_obj_remove_style_all(bannerClip);
+  lv_obj_clear_flag(bannerClip, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_pos(bannerClip, 0, STATUS_DIAG_CONTENT_TOP_Y);
+  lv_obj_set_size(bannerClip, 320, HEADER_H - STATUS_DIAG_CONTENT_TOP_Y);
+  lv_obj_t *bannerImg = lv_image_create(bannerClip);
+  lv_image_set_src(bannerImg, &sunny_header_image);
+  lv_obj_set_pos(bannerImg, 0, -STATUS_DIAG_CONTENT_TOP_Y);  // slides the full image up so only its banner-tail rows land inside bannerClip's window
 
   lv_obj_t *content = lv_obj_create(screen);
   lv_obj_remove_style_all(content);
-  lv_obj_set_pos(content, 0, HEADER_H);
-  lv_obj_set_size(content, 320, 240 - HEADER_H);
+  lv_obj_set_pos(content, 0, STATUS_DIAG_CONTENT_TOP_Y);
+  lv_obj_set_size(content, 320, 240 - STATUS_DIAG_CONTENT_TOP_Y);
   lv_obj_set_style_pad_hor(content, 8, 0);
   lv_obj_set_style_pad_bottom(content, 8, 0);
   lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
@@ -1075,7 +1112,16 @@ lv_obj_t *buildStageScreen(lv_obj_t **contentOut) {
   lv_obj_set_scroll_dir(content, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_AUTO);
 
-  addNavHitboxes(screen, NAV_HITBOXES);  // standardized geometry; on top, header region only
+  lv_obj_t *beamClip = lv_obj_create(screen);
+  lv_obj_remove_style_all(beamClip);
+  lv_obj_clear_flag(beamClip, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_pos(beamClip, 0, 0);
+  lv_obj_set_size(beamClip, 320, STATUS_DIAG_CONTENT_TOP_Y);
+  lv_obj_t *beamImg = lv_image_create(beamClip);
+  lv_image_set_src(beamImg, &sunny_header_image);
+  lv_obj_set_pos(beamImg, 0, 0);  // unchanged position -- this window only ever showed rows 0..STATUS_DIAG_CONTENT_TOP_Y-1 anyway
+
+  addNavHitboxes(screen, NAV_HITBOXES);  // standardized geometry; still last -- top input layer, unaffected
   *contentOut = content;
   return screen;
 }
@@ -1159,6 +1205,51 @@ void syncBodyLightsToggle() {
   if (want == have) return;
   if (want) lv_obj_add_state(bodyLightsToggle, LV_STATE_CHECKED);
   else lv_obj_clear_state(bodyLightsToggle, LV_STATE_CHECKED);
+}
+
+// The two independently-addressable Audio Mode components (per the
+// permanent design rule: unified state != identical interfaces -- no
+// third "Unified Audio Mode" toggle exists here). Same authoritative-only
+// pattern as bodyLightsToggle: never optimistically flips on tap, only
+// moves on a confirmed STATE reply.
+lv_obj_t *audioLedToggle = nullptr;
+lv_obj_t *audioMotorToggle = nullptr;
+lv_obj_t *audioModeActiveLabel = nullptr;  // small derived indicator, shown only when both are confirmed ON
+
+void audioLedToggleEvent(lv_event_t *e) {
+  lv_obj_t *toggle = static_cast<lv_obj_t *>(lv_event_get_target(e));
+  sendAudioLedCommand(!isAudioLedOn());
+  if (isAudioLedOn()) lv_obj_add_state(toggle, LV_STATE_CHECKED);
+  else lv_obj_clear_state(toggle, LV_STATE_CHECKED);
+}
+
+void audioMotorToggleEvent(lv_event_t *e) {
+  lv_obj_t *toggle = static_cast<lv_obj_t *>(lv_event_get_target(e));
+  sendAudioMotorCommand(!isAudioMotorOn());  // may be rejected (ERR AUDIO_MOTOR BLOCKED) -- toggle only moves on confirmed STATE
+  if (isAudioMotorOn()) lv_obj_add_state(toggle, LV_STATE_CHECKED);
+  else lv_obj_clear_state(toggle, LV_STATE_CHECKED);
+}
+
+void syncAudioToggles() {
+  if (audioLedToggle && audioLedKnown()) {
+    bool want = isAudioLedOn();
+    if (lv_obj_has_state(audioLedToggle, LV_STATE_CHECKED) != want) {
+      if (want) lv_obj_add_state(audioLedToggle, LV_STATE_CHECKED);
+      else lv_obj_clear_state(audioLedToggle, LV_STATE_CHECKED);
+    }
+  }
+  if (audioMotorToggle && audioMotorKnown()) {
+    bool want = isAudioMotorOn();
+    if (lv_obj_has_state(audioMotorToggle, LV_STATE_CHECKED) != want) {
+      if (want) lv_obj_add_state(audioMotorToggle, LV_STATE_CHECKED);
+      else lv_obj_clear_state(audioMotorToggle, LV_STATE_CHECKED);
+    }
+  }
+  if (audioModeActiveLabel) {
+    bool active = audioLedKnown() && audioMotorKnown() && isAudioLedOn() && isAudioMotorOn();
+    if (active) lv_obj_clear_flag(audioModeActiveLabel, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(audioModeActiveLabel, LV_OBJ_FLAG_HIDDEN);
+  }
 }
 
 // Real LED Mode picker -- all 9 of the body's canonical BaseEffect
@@ -1388,10 +1479,20 @@ void buildStatusScreen() {
 
   lv_obj_t *behavior = makePanel(content);
   makeLabel(behavior, "Behavior", COL_CHARCOAL);
-  makeToggleRow(behavior, "Audio Reactive", "Respond to music", true);
-  bodyLightsToggle = makeToggleRow(behavior, "LEDs", "Body lights", false);  // real state arrives via link
+  bodyLightsToggle = makeToggleRow(behavior, "Body Lights", "Sunny's LEDs", false);  // real state arrives via link
   lv_obj_add_event_cb(bodyLightsToggle, bodyLightsToggleEvent, LV_EVENT_CLICKED, nullptr);
-  makeToggleRow(behavior, "Motor", "Sunny movement", true);
+  // Audio Reactive = LED overlay only (physical Button4's SHORT press).
+  audioLedToggle = makeToggleRow(behavior, "Audio Reactive", "Lights respond to music", false);
+  lv_obj_add_event_cb(audioLedToggle, audioLedToggleEvent, LV_EVENT_CLICKED, nullptr);
+  // Audio Motor = MusicMotorController only (independently addressable --
+  // NOT the same as physical Button4's long-hold, which coordinates both;
+  // see LinkManager.h's protocol comment for the full architecture note).
+  audioMotorToggle = makeToggleRow(behavior, "Audio Motor", "Sunny moves to music", false);
+  lv_obj_add_event_cb(audioMotorToggle, audioMotorToggleEvent, LV_EVENT_CLICKED, nullptr);
+  // Small derived indicator -- shown only when both confirmed components
+  // are ON; there is no separate stored "unified mode" state anywhere.
+  audioModeActiveLabel = makeLabel(behavior, "AUDIO MODE ACTIVE", COL_GREEN);
+  lv_obj_add_flag(audioModeActiveLabel, LV_OBJ_FLAG_HIDDEN);
 
   lv_obj_t *ledModes = makePanel(content);
   makeLabel(ledModes, "LED Modes", COL_CHARCOAL);
@@ -1774,6 +1875,7 @@ void loop() {
   syncBodyLightsToggle();  // cheap no-op when unchanged; only touches LVGL state on a real confirmed change
   syncLedModeGrid();       // same principle for the 9-mode LED picker
   syncBodyBrightnessSlider();  // same principle for the brightness slider (skips while actively dragged)
+  syncAudioToggles();          // Audio Reactive / Audio Motor + the derived AUDIO MODE ACTIVE indicator
 
   // Development serial services: SD file provisioning ("SFX PUT ...")
   // and remote animation triggers ("SFX ANIM ...") so playback can be

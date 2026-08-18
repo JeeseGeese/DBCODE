@@ -55,6 +55,19 @@
 //     over the button's preset-cycle interface; both share the one
 //     canonical body brightness value. Body also sends STATE BRIGHTNESS
 //     unsolicited on any change, e.g. the physical Brightness button.)
+//   AUDIO_LED ON | AUDIO_LED OFF  -> STATE AUDIO_LED ON|OFF
+//     (LED audio-reactive overlay only -- the SAME half physical Button4's
+//     SHORT press controls; fires that same green/double-red body LED cue.)
+//   AUDIO_MOTOR ON | AUDIO_MOTOR OFF -> STATE AUDIO_MOTOR ON|OFF
+//     (MusicMotorController only -- independently addressable from
+//     AUDIO_LED, per the permanent design rule: unified state != identical
+//     interfaces. ON can be rejected -- ERR AUDIO_MOTOR BLOCKED -- if
+//     motor ownership can't be secured; OFF always succeeds. There is NO
+//     separate "unified mode" command -- physical Button4's long-hold
+//     enables/disables BOTH halves together and the touchscreen will see
+//     two STATE pushes, one per component, from that single gesture.
+//     AUDIO_MODE in STATUS/GET_STATUS is a DERIVED convenience field
+//     (AUDIO_LED && AUDIO_MOTOR), never a third stored state.)
 //   (invalid request)             -> ERR <reason>
 
 // One-time announce + initial GET_STATUS attempt. Call once from
@@ -123,6 +136,22 @@ void sendBodyBrightnessCommand(uint8_t pct);
 // from an unconfirmed request.
 uint8_t currentBodyBrightness();
 bool bodyBrightnessKnown();
+
+// Sends "AUDIO_LED ON\n" / "AUDIO_LED OFF\n". Logs
+// "[LINK] TX AUDIO_LED ON|OFF". Does NOT optimistically update
+// isAudioLedOn() -- waits for the body's STATE reply.
+void sendAudioLedCommand(bool on);
+bool isAudioLedOn();
+bool audioLedKnown();
+
+// Sends "AUDIO_MOTOR ON\n" / "AUDIO_MOTOR OFF\n". Logs
+// "[LINK] TX AUDIO_MOTOR ON|OFF". Does NOT optimistically update
+// isAudioMotorOn() -- waits for the body's STATE reply (which may never
+// arrive if the body rejects an ON request -- watch for ERR AUDIO_MOTOR
+// BLOCKED via handleLinkLine()'s normal ERR logging).
+void sendAudioMotorCommand(bool on);
+bool isAudioMotorOn();
+bool audioMotorKnown();
 
 // Last-known full raw status line verbatim after "STATUS " (e.g.
 // "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0

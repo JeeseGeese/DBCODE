@@ -19,6 +19,24 @@ char ledMode[16] = "";
 bool ledModeIsKnown = false;
 uint8_t bodyBrightness = 0;
 bool bodyBrightnessIsKnown = false;
+bool audioLedOn = false;
+bool audioLedIsKnown = false;
+bool audioMotorOn = false;
+bool audioMotorIsKnown = false;
+
+// Extracts "<FIELD>=0" / "<FIELD>=1" (e.g. "AUDIO_LED=") from a STATUS
+// payload. Shared by the two audio-component fields -- same shape as
+// parseBodyLightsField, generalized since there are now two of these.
+bool parseBinaryField(const String &statusRest, const char *field, bool *out) {
+  int idx = statusRest.indexOf(field);
+  if (idx < 0) return false;
+  int valIdx = idx + strlen(field);
+  if (valIdx >= (int)statusRest.length()) return false;
+  char c = statusRest[valIdx];
+  if (c != '0' && c != '1') return false;
+  *out = (c == '1');
+  return true;
+}
 
 void markLinked() {
   linkEverSeen = true;
@@ -103,6 +121,8 @@ bool handleLinkLine(const String &line) {
     parseBodyLightsField(rest);
     parseLedModeField(rest);
     parseBrightnessField(rest);
+    if (parseBinaryField(rest, "AUDIO_LED=", &audioLedOn)) audioLedIsKnown = true;
+    if (parseBinaryField(rest, "AUDIO_MOTOR=", &audioMotorOn)) audioMotorIsKnown = true;
     markLinked();
     return true;
   }
@@ -149,6 +169,20 @@ bool handleLinkLine(const String &line) {
     markLinked();
     return true;
   }
+  if (line == "STATE AUDIO_LED ON" || line == "STATE AUDIO_LED OFF") {
+    audioLedOn = line.endsWith("ON");
+    audioLedIsKnown = true;
+    Serial.printf("[LINK] RX STATE AUDIO_LED %s\n", audioLedOn ? "ON" : "OFF");
+    markLinked();
+    return true;
+  }
+  if (line == "STATE AUDIO_MOTOR ON" || line == "STATE AUDIO_MOTOR OFF") {
+    audioMotorOn = line.endsWith("ON");
+    audioMotorIsKnown = true;
+    Serial.printf("[LINK] RX STATE AUDIO_MOTOR %s\n", audioMotorOn ? "ON" : "OFF");
+    markLinked();
+    return true;
+  }
   if (line.startsWith("ERR")) {
     Serial.printf("[LINK] RX %s\n", line.c_str());
     markLinked();  // body is still there and answering, just rejected the request
@@ -182,6 +216,16 @@ void sendBodyBrightnessCommand(uint8_t pct) {
   Serial.printf("[LINK] TX BODY_BRIGHTNESS %u\n", (unsigned)pct);
 }
 
+void sendAudioLedCommand(bool on) {
+  Serial.print(on ? F("AUDIO_LED ON\n") : F("AUDIO_LED OFF\n"));
+  Serial.printf("[LINK] TX AUDIO_LED %s\n", on ? "ON" : "OFF");
+}
+
+void sendAudioMotorCommand(bool on) {
+  Serial.print(on ? F("AUDIO_MOTOR ON\n") : F("AUDIO_MOTOR OFF\n"));
+  Serial.printf("[LINK] TX AUDIO_MOTOR %s\n", on ? "ON" : "OFF");
+}
+
 bool isBodyLinked() { return linkEverSeen && (millis() - lastRxMs) < LINK_TIMEOUT_MS; }
 
 bool isBodyLightsOn() { return bodyLightsOn; }
@@ -192,5 +236,11 @@ bool ledModeKnown() { return ledModeIsKnown; }
 
 uint8_t currentBodyBrightness() { return bodyBrightness; }
 bool bodyBrightnessKnown() { return bodyBrightnessIsKnown; }
+
+bool isAudioLedOn() { return audioLedOn; }
+bool audioLedKnown() { return audioLedIsKnown; }
+
+bool isAudioMotorOn() { return audioMotorOn; }
+bool audioMotorKnown() { return audioMotorIsKnown; }
 
 const char *lastBodyStatus() { return lastStatus; }

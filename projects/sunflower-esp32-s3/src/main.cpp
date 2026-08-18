@@ -26,6 +26,7 @@
 #include "MusicMotorController.h"
 #include "SharedI2S.h"
 #include "SpeakerTest.h"
+#include "LinkManager.h"  // PLANNED/NOT YET WIRED -- see include/LinkManager.h
 #include <esp_system.h>
 
 // Temporary test-only serial interface for MotorBehavior (Task 5 of the
@@ -161,6 +162,9 @@ void setup() {
   initSpeakerTest();
 
   initControls();
+
+  initLinkManager();  // PLANNED touchscreen link (not yet wired) -- after Controls/LedEffects,
+                       // since GET_STATUS reads their existing state accessors
 
   // BEGIN HARDWARE TEST
   // Temporary bring-up verification -- see include/HardwareTest.h for scope
@@ -1275,6 +1279,8 @@ void loop() {
   updateControls(now);   // buttons -- non-blocking, always runs, even during MotorPriorityMode, so
                           // buttons/emergency-stop stay live (Task 3 requirement); serial is handled
                           // above by pollSerialDispatcher(), not by updateControls() itself anymore
+  updateLinkManager(now); // PLANNED touchscreen link (not yet wired) -- own UART (Serial1), never
+                          // touches the primary Serial dispatcher above; non-blocking, always runs
   // Suspended during MotorPriorityMode (boot-equivalent runtime motor
   // test) so mic reads/RMS processing don't compete with the motor for
   // system resources, mirroring the quiet state present during the

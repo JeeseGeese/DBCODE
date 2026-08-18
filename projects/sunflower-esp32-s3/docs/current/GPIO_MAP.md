@@ -21,6 +21,8 @@ comment found and fixed during the V1 audit).
 | DRV8833 IN1 (motor) | 8 | `MotorDriver.cpp` (sole owner of all GPIO8/9 access) | `digitalWrite` normally; briefly attached to an LEDC PWM channel only while `MotorPwmCalibration` owns it |
 | DRV8833 IN2 (motor) | 9 | `MotorDriver.cpp` | same as IN1 |
 | DRV8833 SLEEP/nSLEEP | — | not wired / not driven by firmware | |
+| Touchscreen link RX (`Serial1`) | 12 | `LinkManager.cpp` | UART from Sunny touchscreen's P2 connector pin 3 (TXD0); 115200 baud. Physically validated 2026-08-17 — see `projects/sunny-display-esp32/docs/DISPLAY_BODY_LINK.md` |
+| Touchscreen link TX (`Serial1`) | 13 | `LinkManager.cpp` | UART to Sunny touchscreen's P2 connector pin 4 (RXD0); same link |
 
 **Unassigned — do not invent a pin number for these without a hardware
 audit**: future Button 5/6, a conversation-enable switch, a

@@ -1240,6 +1240,50 @@ void syncLedModeGrid() {
   }
 }
 
+// Real Body Light Brightness control -- a genuine touchscreen enhancement
+// over the physical button's 9-preset cycle (per user direction: keep the
+// smooth slider, don't downgrade it to discrete steps). Both interfaces
+// still mutate the SAME canonical body brightness value -- the slider
+// just offers finer precision the button doesn't. Live-drags the visual
+// thumb/label locally (standard slider feel) while throttling outbound
+// BODY_BRIGHTNESS requests so dragging doesn't flood the UART; the final
+// value is always sent on release regardless of the throttle window. The
+// body's STATE reply is still what ultimately confirms the value -- sync
+// only overwrites the slider when it's not actively being dragged, so a
+// live drag is never fought.
+lv_obj_t *bodyBrightnessSlider = nullptr;
+lv_obj_t *bodyBrightnessValueLabel = nullptr;
+uint32_t lastBodyBrightnessSendMs = 0;
+constexpr uint32_t BODY_BRIGHTNESS_SEND_THROTTLE_MS = 75;
+
+void bodyBrightnessDragEvent(lv_event_t *e) {
+  int val = lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e)));
+  if (bodyBrightnessValueLabel) lv_label_set_text_fmt(bodyBrightnessValueLabel, "%d%%", val);
+  uint32_t now = millis();
+  if (now - lastBodyBrightnessSendMs >= BODY_BRIGHTNESS_SEND_THROTTLE_MS) {
+    lastBodyBrightnessSendMs = now;
+    sendBodyBrightnessCommand((uint8_t)val);
+  }
+}
+
+void bodyBrightnessReleaseEvent(lv_event_t *e) {
+  int val = lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e)));
+  lastBodyBrightnessSendMs = millis();
+  sendBodyBrightnessCommand((uint8_t)val);  // guarantee the settled value is sent even if throttled just before release
+}
+
+// Cheap no-op when unchanged; never fights an in-progress drag.
+void syncBodyBrightnessSlider() {
+  if (!bodyBrightnessSlider || !bodyBrightnessKnown()) return;
+  if (lv_obj_has_state(bodyBrightnessSlider, LV_STATE_PRESSED)) return;
+  static uint16_t lastSynced = 0xFFFF;
+  uint8_t confirmed = currentBodyBrightness();
+  if (lastSynced == confirmed) return;
+  lastSynced = confirmed;
+  lv_slider_set_value(bodyBrightnessSlider, confirmed, LV_ANIM_OFF);
+  if (bodyBrightnessValueLabel) lv_label_set_text_fmt(bodyBrightnessValueLabel, "%d%%", confirmed);
+}
+
 // "Label + value, slider underneath" -- SunnySlider (mock local values).
 void makeSliderRow(lv_obj_t *panel, const char *label, int value, int min, int max) {
   lv_obj_t *row = lv_obj_create(panel);
@@ -1352,7 +1396,29 @@ void buildStatusScreen() {
   lv_obj_t *ledModes = makePanel(content);
   makeLabel(ledModes, "LED Modes", COL_CHARCOAL);
   makeLedModeGrid(ledModes);
-  makeSliderRow(ledModes, "Body Light Brightness", 20, 5, 100);
+
+  // Real Body Light Brightness -- see syncBodyBrightnessSlider() above for
+  // why this is bespoke rather than the generic (still-mock) makeSliderRow.
+  lv_obj_t *brightRow = lv_obj_create(ledModes);
+  lv_obj_remove_style_all(brightRow);
+  lv_obj_set_width(brightRow, lv_pct(100));
+  lv_obj_set_height(brightRow, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(brightRow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(brightRow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(brightRow, LV_OBJ_FLAG_SCROLLABLE);
+  makeLabel(brightRow, "Body Light Brightness", COL_CHARCOAL);
+  bodyBrightnessValueLabel = makeLabel(brightRow, "--%", COL_MUTED);  // "--" until GET_STATUS confirms real state
+
+  bodyBrightnessSlider = lv_slider_create(ledModes);
+  lv_obj_set_width(bodyBrightnessSlider, lv_pct(96));
+  lv_obj_set_height(bodyBrightnessSlider, 10);
+  lv_slider_set_range(bodyBrightnessSlider, 3, 100);  // 3% is the body's established minimum usable brightness
+  lv_slider_set_value(bodyBrightnessSlider, 20, LV_ANIM_OFF);  // boot-default preview; real value arrives via link
+  lv_obj_set_style_bg_color(bodyBrightnessSlider, lv_color_hex(COL_SUNFLOWER), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(bodyBrightnessSlider, lv_color_hex(COL_ORANGE), LV_PART_KNOB);
+  lv_obj_set_ext_click_area(bodyBrightnessSlider, 8);  // resistive-finger forgiveness, matches the Diag brightness slider
+  lv_obj_add_event_cb(bodyBrightnessSlider, bodyBrightnessDragEvent, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(bodyBrightnessSlider, bodyBrightnessReleaseEvent, LV_EVENT_RELEASED, nullptr);
 
   lv_obj_t *microphone = makePanel(content);
   makeLabel(microphone, "Microphone", COL_CHARCOAL);
@@ -1707,6 +1773,7 @@ void loop() {
   updateLinkManager(now);
   syncBodyLightsToggle();  // cheap no-op when unchanged; only touches LVGL state on a real confirmed change
   syncLedModeGrid();       // same principle for the 9-mode LED picker
+  syncBodyBrightnessSlider();  // same principle for the brightness slider (skips while actively dragged)
 
   // Development serial services: SD file provisioning ("SFX PUT ...")
   // and remote animation triggers ("SFX ANIM ...") so playback can be

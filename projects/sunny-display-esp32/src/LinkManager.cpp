@@ -17,6 +17,8 @@ bool bodyLightsOn = false;
 bool bodyLightsIsKnown = false;
 char ledMode[16] = "";
 bool ledModeIsKnown = false;
+uint8_t bodyBrightness = 0;
+bool bodyBrightnessIsKnown = false;
 
 void markLinked() {
   linkEverSeen = true;
@@ -47,6 +49,25 @@ void parseLedModeField(const String &statusRest) {
   snprintf(ledMode, sizeof(ledMode), "%s", name.c_str());
   ledModeIsKnown = true;
   Serial.printf("[UI] status sync LED_MODE=%s\n", ledMode);
+}
+
+// Extracts "BRIGHTNESS=<0-3 digits>" from a STATUS payload. Bounded,
+// digits-only parse (no atoi on untrusted input); absent/malformed field
+// leaves cached state untouched.
+void parseBrightnessField(const String &statusRest) {
+  int idx = statusRest.indexOf("BRIGHTNESS=");
+  if (idx < 0) return;
+  int start = idx + 11;
+  uint16_t v = 0;
+  int i = start;
+  for (; i < (int)statusRest.length() && i < start + 3; i++) {
+    char c = statusRest[i];
+    if (c < '0' || c > '9') break;
+    v = v * 10 + (c - '0');
+  }
+  if (i == start || v > 100) return;  // no digits found, or out of any sane range
+  bodyBrightness = (uint8_t)v;
+  bodyBrightnessIsKnown = true;
 }
 }  // namespace
 
@@ -81,6 +102,7 @@ bool handleLinkLine(const String &line) {
     snprintf(lastStatus, sizeof(lastStatus), "%s", rest.c_str());
     parseBodyLightsField(rest);
     parseLedModeField(rest);
+    parseBrightnessField(rest);
     markLinked();
     return true;
   }
@@ -102,6 +124,28 @@ bool handleLinkLine(const String &line) {
     snprintf(ledMode, sizeof(ledMode), "%s", name.c_str());
     ledModeIsKnown = true;
     Serial.printf("[LINK] RX STATE LED_MODE %s\n", ledMode);
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("STATE BRIGHTNESS ")) {
+    // "STATE BRIGHTNESS " is exactly 17 chars (verified precisely --
+    // this exact off-by-one class of bug already bit STATE LED_MODE once;
+    // double-checking here rather than trusting manual counting again).
+    uint16_t v = 0;
+    bool any = false;
+    for (int i = 17; i < (int)line.length() && i < 20; i++) {
+      char c = line[i];
+      if (c < '0' || c > '9') break;
+      v = v * 10 + (c - '0');
+      any = true;
+    }
+    if (any && v <= 100) {
+      bodyBrightness = (uint8_t)v;
+      bodyBrightnessIsKnown = true;
+      Serial.printf("[LINK] RX STATE BRIGHTNESS %u\n", (unsigned)bodyBrightness);
+    } else {
+      Serial.printf("[LINK] RX STATE BRIGHTNESS (malformed) %s\n", line.c_str());
+    }
     markLinked();
     return true;
   }
@@ -133,6 +177,11 @@ void sendLedModeCommand(const char *name) {
   Serial.printf("[LINK] TX LED_MODE %s\n", name);
 }
 
+void sendBodyBrightnessCommand(uint8_t pct) {
+  Serial.printf("BODY_BRIGHTNESS %u\n", (unsigned)pct);
+  Serial.printf("[LINK] TX BODY_BRIGHTNESS %u\n", (unsigned)pct);
+}
+
 bool isBodyLinked() { return linkEverSeen && (millis() - lastRxMs) < LINK_TIMEOUT_MS; }
 
 bool isBodyLightsOn() { return bodyLightsOn; }
@@ -140,5 +189,8 @@ bool bodyLightsKnown() { return bodyLightsIsKnown; }
 
 const char *currentLedMode() { return ledMode; }
 bool ledModeKnown() { return ledModeIsKnown; }
+
+uint8_t currentBodyBrightness() { return bodyBrightness; }
+bool bodyBrightnessKnown() { return bodyBrightnessIsKnown; }
 
 const char *lastBodyStatus() { return lastStatus; }

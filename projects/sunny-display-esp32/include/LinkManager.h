@@ -49,6 +49,12 @@
 //     FIREFLY_GARDEN/AURORA/SOLAR_FLARE/AUTO_SHOWCASE. Body also sends
 //     STATE BODY_LIGHTS/STATE LED_MODE unsolicited whenever the real
 //     state changes for ANY reason, e.g. a physical button.)
+//   BODY_BRIGHTNESS <3-100>       -> STATE BRIGHTNESS <pct>
+//     (ANY integer 3-100, not just the physical button's 9 presets --
+//     the touchscreen's precision slider is an intentional enhancement
+//     over the button's preset-cycle interface; both share the one
+//     canonical body brightness value. Body also sends STATE BRIGHTNESS
+//     unsolicited on any change, e.g. the physical Brightness button.)
 //   (invalid request)             -> ERR <reason>
 
 // One-time announce + initial GET_STATUS attempt. Call once from
@@ -105,6 +111,18 @@ void sendLedModeCommand(const char *name);
 // Empty string if ledModeKnown() is false.
 const char *currentLedMode();
 bool ledModeKnown();
+
+// Sends "BODY_BRIGHTNESS <pct>\n" (pct 3-100, any value -- the
+// touchscreen slider's precision enhancement). Logs
+// "[LINK] TX BODY_BRIGHTNESS <pct>". Does NOT optimistically update
+// currentBodyBrightness() -- waits for the body's STATE reply.
+void sendBodyBrightnessCommand(uint8_t pct);
+
+// The body's last CONFIRMED brightness percentage (0 if unknown -- check
+// bodyBrightnessKnown() first), from a STATUS or STATE reply -- never
+// from an unconfirmed request.
+uint8_t currentBodyBrightness();
+bool bodyBrightnessKnown();
 
 // Last-known full raw status line verbatim after "STATUS " (e.g.
 // "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0

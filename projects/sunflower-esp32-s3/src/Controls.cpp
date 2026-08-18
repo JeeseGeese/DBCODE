@@ -231,22 +231,48 @@ static void setAudioOverlayEnabledInternal(bool enabled, unsigned long now) {
   }
 }
 
+// Mechanism-only motor-half apply (NO cue firing -- callers decide cue
+// policy, since a coordinated Unified Audio Mode transition must fire
+// exactly ONE cue for both halves together, while a standalone touchscreen
+// Audio Motor request fires its own). This is the ONE motor-enable code
+// path -- both setUserAudioModeEnabled() and the standalone
+// setAudioReactiveMotorEnabled() below call this; there is no second
+// motor-starting implementation anywhere. Same ownership/safety checks
+// either way. Returns true on success (including an idempotent no-op),
+// false if rejected (already logged the reason).
+static bool applyAudioReactiveMotorCore(bool enabled) {
+  if (!enabled) {
+    musicMotorDisable();  // always allowed, idempotent, same safe-shutdown entry point as before
+    return true;
+  }
+  if (isMusicMotorControllerActive()) return true;  // already on -- idempotent no-op
+  // Motor ownership must be secured before touching anything -- note:
+  // MusicMotorController already being active is a partial state this call
+  // can complete, not a conflict (isAnyMotorDiagnosticActive() would
+  // otherwise report true for MusicMotorController's own presence).
+  if (isAnyMotorDiagnosticActive() && !isMusicMotorControllerActive()) {
+    const char *owner = currentMotorOwnerName();
+    Serial.printf("[AUDIO MOTOR] Enable rejected: motor owned by %s\n", owner ? owner : "another diagnostic");
+    return false;
+  }
+  musicMotorEnable();  // idempotent -- "[MUSIC MOTOR] Already enabled" no-op if already on
+  if (!isMusicMotorControllerActive()) {
+    // musicMotorEnable() refused internally (e.g. isExpressiveMotionMoving()).
+    Serial.println(F("[AUDIO MOTOR] Enable rejected: MusicMotorController failed to start"));
+    return false;
+  }
+  return true;
+}
+
 // Trigger point for the visual cue and the ON/OFF toggle itself --
 // Button4's short-press release edge and serial 'x'. Never changes which
 // overlay mode is selected, only whether it's currently active. The cue is
 // armed and the confirmation printed unconditionally, even while muted;
 // only the actual LED rendering is suppressed while muted, in main.cpp.
-static void toggleOverlayOffOn() {
-  unsigned long now = millis();
-  setAudioOverlayEnabledInternal(!audioOverlayEnabled, now);
-  if (audioOverlayEnabled) {
-    startVisualCue(VisualCueType::OVERLAY_ENABLED, now);
-    Serial.println(F("[CUE] Audio overlay enabled (green flash)"));
-  } else {
-    startVisualCue(VisualCueType::OVERLAY_DISABLED, now);
-    Serial.println(F("[CUE] Audio overlay disabled (double red flash)"));
-  }
-}
+// Shares its mechanism with the standalone touchscreen setter below --
+// this is that same function, just always flipping instead of taking an
+// explicit target.
+static void toggleOverlayOffOn() { setAudioReactiveLedsEnabled(!audioOverlayEnabled); }
 
 // Unified Audio Mode -- see Controls.h for the full contract. Derived
 // read, never stored separately, so it can't drift from the two states it
@@ -258,19 +284,20 @@ bool isUserAudioModeEnabled() {
 // The ONLY coordinated enable/disable path for Audio Mode -- Button4's
 // long-hold handler and the 'audiomode on/off' serial command both funnel
 // through this. See Controls.h for the full contract (rejection semantics,
-// idempotence, return value).
+// idempotence, return value). Calls the SAME core mechanisms
+// (applyAudioReactiveMotorCore / setAudioOverlayEnabledInternal) the two
+// standalone touchscreen setters use -- but fires exactly ONE cue for the
+// whole coordinated transition (never one per half), matching the
+// physically-validated button behavior byte-for-byte.
 bool setUserAudioModeEnabled(bool enabled) {
   unsigned long now = millis();
 
   if (!enabled) {
     // Disabling is always allowed, matching emergency-stop's own "always
     // permitted to stop" philosophy -- never refused, even if only one
-    // half was actually on. musicMotorDisable() is MusicMotorController's
-    // own safe-shutdown entry point (see MusicMotorController.cpp's
-    // hardStop()/resetRuntimeState()) -- this function does not duplicate
-    // any of that internal cleanup.
+    // half was actually on.
     setAudioOverlayEnabledInternal(false, now);
-    musicMotorDisable();
+    applyAudioReactiveMotorCore(false);
     startVisualCue(VisualCueType::OVERLAY_DISABLED, now);
     Serial.println(F("[AUDIO MODE] OFF | LED overlay=OFF | MusicMotor=OFF | Motor=STOPPED"));
     return true;
@@ -282,23 +309,8 @@ bool setUserAudioModeEnabled(bool enabled) {
   }
 
   // Motor ownership must be secured before touching the LED half -- do not
-  // silently enable the LED overlay while the motor half fails. Note:
-  // MusicMotorController already being active (e.g. a prior standalone
-  // 'musicmotor on' with the overlay still off) is a partial state this
-  // call can complete, not a conflict to reject -- isAnyMotorDiagnosticActive()
-  // would otherwise report true for MusicMotorController's own presence.
-  if (isAnyMotorDiagnosticActive() && !isMusicMotorControllerActive()) {
-    const char *owner = currentMotorOwnerName();
-    Serial.printf("[AUDIO MODE] Enable rejected: motor owned by %s\n", owner ? owner : "another diagnostic");
-    startVisualCue(VisualCueType::AUDIO_MODE_BLOCKED, now);
-    return false;
-  }
-
-  musicMotorEnable();  // idempotent -- "[MUSIC MOTOR] Already enabled" no-op if already on
-  if (!isMusicMotorControllerActive()) {
-    // musicMotorEnable() refused internally (e.g. isExpressiveMotionMoving())
-    // despite the ownership check above -- report and leave both halves off.
-    Serial.println(F("[AUDIO MODE] Enable rejected: MusicMotorController failed to start"));
+  // silently enable the LED overlay while the motor half fails.
+  if (!applyAudioReactiveMotorCore(true)) {
     startVisualCue(VisualCueType::AUDIO_MODE_BLOCKED, now);
     return false;
   }
@@ -1267,5 +1279,58 @@ bool setBrightnessPercent(uint8_t pct) {
   if (currentBrightnessPercent == pct) return true;  // idempotent no-op, still a valid request
   currentBrightnessPercent = pct;
   Serial.printf("[BRIGHTNESS] %d%% | raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
+  return true;
+}
+
+// Standalone LED-only control for LinkManager (touchscreen "Audio
+// Reactive" toggle). Always succeeds (no ownership conflict exists for
+// LEDs alone) -- fires the SAME green/double-red cue physical Button4's
+// short press uses, exactly once, only if the state actually changes
+// (idempotent request = silent no-op, no redundant cue).
+bool setAudioReactiveLedsEnabled(bool enabled) {
+  bool wasEnabled = audioOverlayEnabled;
+  unsigned long now = millis();
+  setAudioOverlayEnabledInternal(enabled, now);
+  if (audioOverlayEnabled != wasEnabled) {
+    if (audioOverlayEnabled) {
+      startVisualCue(VisualCueType::OVERLAY_ENABLED, now);
+      Serial.println(F("[CUE] Audio overlay enabled (green flash)"));
+    } else {
+      startVisualCue(VisualCueType::OVERLAY_DISABLED, now);
+      Serial.println(F("[CUE] Audio overlay disabled (double red flash)"));
+    }
+  }
+  return true;
+}
+
+bool isAudioReactiveMotorEnabled() { return isMusicMotorControllerActive(); }
+
+// Standalone motor-only control for LinkManager (touchscreen "Audio
+// Motor" toggle) -- deliberately NOT setUserAudioModeEnabled(), which
+// intentionally couples both halves. Calls the exact same
+// applyAudioReactiveMotorCore() mechanism setUserAudioModeEnabled() uses
+// for its own motor half (one motor-enable code path, not a second
+// engine), with the same ownership/safety checks, then fires its own
+// green/double-red cue (or AUDIO_MODE_BLOCKED on rejection) since this
+// standalone request IS the whole transition, not one half of a
+// coordinated pair. Idempotent request = silent no-op, no redundant cue.
+bool setAudioReactiveMotorEnabled(bool enabled) {
+  bool wasActive = isMusicMotorControllerActive();
+  bool ok = applyAudioReactiveMotorCore(enabled);
+  unsigned long now = millis();
+  if (!ok) {
+    startVisualCue(VisualCueType::AUDIO_MODE_BLOCKED, now);
+    return false;
+  }
+  bool nowActive = isMusicMotorControllerActive();
+  if (nowActive != wasActive) {
+    if (nowActive) {
+      startVisualCue(VisualCueType::OVERLAY_ENABLED, now);
+      Serial.println(F("[CUE] Audio motor enabled (green flash)"));
+    } else {
+      startVisualCue(VisualCueType::OVERLAY_DISABLED, now);
+      Serial.println(F("[CUE] Audio motor disabled (double red flash)"));
+    }
+  }
   return true;
 }

@@ -71,6 +71,16 @@ struct VisualCueState {
 };
 static VisualCueState cue;
 
+// One-slot pending request -- see startVisualCue()'s comment below for
+// why this exists (root cause of the "rapid-toggle cue sometimes never
+// visibly flashes" bug: multiple UART commands drained in a single
+// updateLinkManager() call, all calling startVisualCue() well inside one
+// FRAME_INTERVAL_MS render tick, previously committed instantly and
+// could overwrite each other before renderVisualCue() ever painted a
+// single frame of the earlier one).
+static bool pendingCueSet = false;
+static VisualCueType pendingCueType = VisualCueType::NONE;
+
 static const CuePhase *phasesFor(VisualCueType type, uint8_t &count) {
   switch (type) {
     case VisualCueType::OVERLAY_ENABLED:
@@ -119,30 +129,45 @@ static RGB8 colorFor(VisualCueType type) {
   return RGB8{0, 0, 0};
 }
 
-// Retrigger semantics: unconditionally overwrites any in-progress cue --
-// there is exactly one cue slot, never a queue, so the newest toggle
-// always wins and starts clean from phase 0.
+// Retrigger semantics: the NEWEST request always wins, exactly one cue
+// slot, never a queue -- but the commit itself is DEFERRED to the next
+// renderVisualCue() call rather than applied instantly here. Multiple
+// calls to this function between two render ticks (e.g. several UART
+// commands drained in one updateLinkManager() pass, well inside one
+// FRAME_INTERVAL_MS) only ever leave the LAST one pending; whichever cue
+// is actually committed at the next render always gets to paint at least
+// one full frame before anything else can interrupt it, since nothing
+// else commits except through that same render-time step. This is what
+// "latest state wins" means in practice: the final accepted transition's
+// cue is guaranteed visible, not just requested.
 void startVisualCue(VisualCueType type, uint32_t now) {
-  if (type == VisualCueType::NONE) {
-    cue.active = false;
-    return;
-  }
-
-  uint8_t count;
-  const CuePhase *phases = phasesFor(type, count);
-
-  cue.type = type;
-  cue.phase = 0;
-  cue.phaseStartedMs = now;
-  cue.active = true;
-
-  Serial.printf("[CUE] Start: %s\n", cueTypeName(type));
-  if (phases && count > 0) {
-    Serial.printf("[CUE] Phase 0: %s %ums\n", phases[0].label, (unsigned)phases[0].durationMs);
-  }
+  (void)now;  // committed with the render call's OWN `now`, at most one FRAME_INTERVAL_MS later -- imperceptible
+  Serial.printf("[CUE] request %s\n", cueTypeName(type));
+  pendingCueType = type;
+  pendingCueSet = true;
 }
 
 bool renderVisualCue(uint32_t now, RGB8 *buf) {
+  if (pendingCueSet) {
+    pendingCueSet = false;
+    if (pendingCueType == VisualCueType::NONE) {
+      if (cue.active) Serial.println(F("[CUE] interrupt -> NONE"));
+      cue.active = false;
+    } else {
+      if (cue.active) Serial.printf("[CUE] interrupt %s -> %s\n", cueTypeName(cue.type), cueTypeName(pendingCueType));
+      cue.type = pendingCueType;
+      cue.phase = 0;
+      cue.phaseStartedMs = now;
+      cue.active = true;
+      uint8_t startCount;
+      const CuePhase *startPhases = phasesFor(cue.type, startCount);
+      Serial.printf("[CUE] Start: %s\n", cueTypeName(cue.type));
+      if (startPhases && startCount > 0) {
+        Serial.printf("[CUE] Phase 0: %s %ums\n", startPhases[0].label, (unsigned)startPhases[0].durationMs);
+      }
+    }
+  }
+
   if (!cue.active) return false;
 
   uint8_t count;

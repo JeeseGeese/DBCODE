@@ -93,6 +93,32 @@ bool isUserAudioModeEnabled();
 // false only for a rejected enable request.
 bool setUserAudioModeEnabled(bool enabled);
 
+// Independently-addressable halves of Audio Mode, for LinkManager
+// (touchscreen "Audio Reactive"/"Audio Motor" controls) -- per the
+// permanent design rule (unified state != identical user interfaces),
+// the touchscreen exposes both components separately rather than only
+// the combined Button4 long-hold gesture. isUserAudioModeEnabled() above
+// stays derived and automatically becomes true the moment BOTH of these
+// are true, from ANY combination of sources (touchscreen, Button4 short
+// press, Button4 long hold) -- there is no third stored "unified" flag.
+//
+// setAudioReactiveLedsEnabled(): LED-overlay-only, always succeeds (no
+// ownership conflict exists for LEDs alone). Fires the SAME green/
+// double-red cue Button4's short press uses -- exactly once, only on an
+// actual state change (idempotent request = silent no-op).
+bool setAudioReactiveLedsEnabled(bool enabled);
+
+// setAudioReactiveMotorEnabled(): MusicMotorController-only, deliberately
+// NOT setUserAudioModeEnabled() (which intentionally couples both
+// halves) -- calls the exact same underlying motor-enable mechanism/
+// ownership checks as the coordinated path (one motor-enable code path,
+// not a second engine), just addressable on its own. Can be rejected
+// (motor owned elsewhere, or MusicMotorController itself refuses) --
+// fires AUDIO_MODE_BLOCKED and returns false in that case, same cue the
+// coordinated path already uses for rejection. OFF always succeeds.
+bool setAudioReactiveMotorEnabled(bool enabled);
+bool isAudioReactiveMotorEnabled();
+
 bool isMuted();
 
 // Exported setter for MotorPowerGuard (see include/MotorPowerGuard.h) --

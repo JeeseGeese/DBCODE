@@ -41,6 +41,10 @@ BaseEffect lastPushedMode = BaseEffect::COUNT;  // never a real value -- forces 
 bool modeEverPushed = false;
 uint16_t lastPushedBrightness = 0xFFFF;  // never a real percent (0-100) -- forces an initial push
 bool brightnessEverPushed = false;
+bool lastPushedAudioLed = true;  // desynced from boot default (false) -- forces an initial push
+bool audioLedEverPushed = false;
+bool lastPushedAudioMotor = true;
+bool audioMotorEverPushed = false;
 
 // Bounded, explicit-reject parse of a 1-3 digit percentage (no atoi/strtol
 // on unbounded/untrusted input) -- true only for a well-formed, in-range
@@ -74,10 +78,16 @@ bool nameToBaseEffect(const char *name, BaseEffect *out) {
 }
 
 void sendStatus() {
-  char msg[112];
-  snprintf(msg, sizeof(msg), "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_MODE=%d BRIGHTNESS=%u\n",
+  char msg[160];
+  // AUDIO_LED/AUDIO_MOTOR are the two independently-addressable canonical
+  // components; AUDIO_MODE is kept for compatibility but stays a DERIVED
+  // read (isUserAudioModeEnabled() = AUDIO_LED && AUDIO_MOTOR) -- never a
+  // third stored flag, per the permanent unified-state design rule.
+  snprintf(msg, sizeof(msg),
+           "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_LED=%d AUDIO_MOTOR=%d AUDIO_MODE=%d BRIGHTNESS=%u\n",
            isMuted() ? 0 : 1, BASE_EFFECT_NAMES[(uint8_t)getCurrentBaseEffect()], isMuted() ? 1 : 0,
-           isUserAudioModeEnabled() ? 1 : 0, (unsigned)getBrightnessPercent());
+           isAudioOverlayEnabled() ? 1 : 0, isAudioReactiveMotorEnabled() ? 1 : 0, isUserAudioModeEnabled() ? 1 : 0,
+           (unsigned)getBrightnessPercent());
   Serial1.print(msg);
   Serial.printf("[LINK] TX %s", msg);  // msg already ends in \n
 }
@@ -105,6 +115,22 @@ void sendBrightnessState() {
   Serial.printf("[LINK] STATE BRIGHTNESS %u\n", (unsigned)pct);
   lastPushedBrightness = pct;
   brightnessEverPushed = true;
+}
+
+void sendAudioLedState() {
+  bool on = isAudioOverlayEnabled();
+  Serial1.print(on ? F("STATE AUDIO_LED ON\n") : F("STATE AUDIO_LED OFF\n"));
+  Serial.printf("[LINK] STATE AUDIO_LED %s\n", on ? "ON" : "OFF");
+  lastPushedAudioLed = on;
+  audioLedEverPushed = true;
+}
+
+void sendAudioMotorState() {
+  bool on = isAudioReactiveMotorEnabled();
+  Serial1.print(on ? F("STATE AUDIO_MOTOR ON\n") : F("STATE AUDIO_MOTOR OFF\n"));
+  Serial.printf("[LINK] STATE AUDIO_MOTOR %s\n", on ? "ON" : "OFF");
+  lastPushedAudioMotor = on;
+  audioMotorEverPushed = true;
 }
 
 void handleLine(const char *line) {
@@ -145,6 +171,30 @@ void handleLine(const char *line) {
       Serial1.print(F("ERR BRIGHTNESS INVALID\n"));
       Serial.println(F("[LINK] TX ERR BRIGHTNESS INVALID"));
     }
+  } else if (strcmp(line, "AUDIO_LED ON") == 0) {
+    Serial.println(F("[LINK] RX AUDIO_LED ON"));
+    setAudioReactiveLedsEnabled(true);  // always succeeds; STATE push handled below
+  } else if (strcmp(line, "AUDIO_LED OFF") == 0) {
+    Serial.println(F("[LINK] RX AUDIO_LED OFF"));
+    setAudioReactiveLedsEnabled(false);
+  } else if (strncmp(line, "AUDIO_LED", 9) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    Serial1.print(F("ERR unrecognized AUDIO_LED argument\n"));
+    Serial.println(F("[LINK] TX ERR unrecognized AUDIO_LED argument"));
+  } else if (strcmp(line, "AUDIO_MOTOR ON") == 0) {
+    Serial.println(F("[LINK] RX AUDIO_MOTOR ON"));
+    if (!setAudioReactiveMotorEnabled(true)) {
+      Serial1.print(F("ERR AUDIO_MOTOR BLOCKED\n"));
+      Serial.println(F("[LINK] TX ERR AUDIO_MOTOR BLOCKED"));
+    }
+    // success: STATE push handled below, same single-path pattern as everything else
+  } else if (strcmp(line, "AUDIO_MOTOR OFF") == 0) {
+    Serial.println(F("[LINK] RX AUDIO_MOTOR OFF"));
+    setAudioReactiveMotorEnabled(false);  // always succeeds
+  } else if (strncmp(line, "AUDIO_MOTOR", 11) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    Serial1.print(F("ERR unrecognized AUDIO_MOTOR argument\n"));
+    Serial.println(F("[LINK] TX ERR unrecognized AUDIO_MOTOR argument"));
   } else if (line[0] != '\0') {
     Serial.printf("[LINK] RX (unrecognized) %s\n", line);
   }
@@ -189,5 +239,11 @@ void updateLinkManager(unsigned long nowMs) {
   // whichever changed the value, this is the one path that notices and
   // pushes STATE BRIGHTNESS.
   if (!brightnessEverPushed || getBrightnessPercent() != lastPushedBrightness) sendBrightnessState();
+  // Same principle for the two independent Audio Mode components: a
+  // touchscreen AUDIO_LED/AUDIO_MOTOR request, physical Button4 (short
+  // press = LED only, long hold = coordinated path affecting both), or
+  // MotorPowerGuard stopping the motor all flow through this one check.
+  if (!audioLedEverPushed || isAudioOverlayEnabled() != lastPushedAudioLed) sendAudioLedState();
+  if (!audioMotorEverPushed || isAudioReactiveMotorEnabled() != lastPushedAudioMotor) sendAudioMotorState();
   (void)nowMs;
 }

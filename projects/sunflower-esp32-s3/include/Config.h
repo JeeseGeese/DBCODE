@@ -221,7 +221,37 @@ constexpr uint8_t VISUAL_CUE_BRIGHTNESS_RAW = 115; // ~45%
 // These are preserved as defaults per instructions -- NOT re-tuned here.
 #define AUDIO_NOISE_FLOOR 20000.0f      // starting point for the adaptive floor below
 #define AUDIO_MAX_RMS 200000.0f         // normalization ceiling; loud speech/music reaches ~1.0 here
-#define AUDIO_CLAP_THRESHOLD 400000.0f  // above loud speech (~360k), below typical clap RMS (~500k+)
+#define AUDIO_CLAP_THRESHOLD 400000.0f  // above loud speech (~360k), below typical clap RMS (~500k+) -- an
+                                         // absolute RMS threshold, deliberately independent of Mic
+                                         // Sensitivity (see AudioAnalyzer.h's setMicSensitivityPercent()):
+                                         // clap detection must not become wildly trigger-happy just because
+                                         // the user raised sensitivity for a quiet room.
+// Mic Sensitivity (see AudioAnalyzer.h) -- ASYMMETRIC octave spans either
+// side of sensitivity=50 (which stays scale=1.0 exactly, reproducing the
+// original AUDIO_MAX_RMS-only mapping -- Sunny's boot-time behavior is
+// unchanged). The two halves are calibrated independently, not mirrored,
+// because the real-world swing needed on each side is genuinely
+// different -- a single symmetric range can't fit both without breaking
+// one side (see the 2026-08 physical calibration below).
+//
+// HIGH half (51-100, QUIET/phone/conversation): physically validated --
+// first-pass physical testing (touchscreen slider dragged across its full
+// range while talking/playing music) confirmed this feels right as-is;
+// left unchanged.
+//
+// LOW half (1-50, FESTIVAL/massive PA): WIDENED after first-pass physical
+// testing showed a close, loud yell (measured via 'micdiag on': rms as
+// high as ~1,795,000) still pegged the meter at sensitivity=1, the lowest
+// setting -- the original 3-octave-total estimate gave only a ~22.6x/
+// 0.35x range each side, nowhere near enough headroom on the low side.
+// 4.5 octaves (~22.6x) puts that measured yell at roughly 40% normalized
+// at sensitivity=1, leaving real headroom above a loud yell for an actual
+// festival PA/subs to still register distinctly higher -- not yet
+// verified against a real festival-level source (see the physical
+// calibration plan), but grounded in a real measurement rather than a
+// guess.
+#define MIC_SENSITIVITY_LOW_OCTAVES 4.5f
+#define MIC_SENSITIVITY_HIGH_OCTAVES 1.5f
 #define AUDIO_ATTACK_SMOOTHING 0.6f     // fast rise: speech/claps register almost immediately. Higher = snappier, more jittery
 #define AUDIO_RELEASE_SMOOTHING 0.08f   // slow fall: avoids visible flicker between samples. Higher = faster decay, more responsive but twitchier
 #define AUDIO_CLAP_DECAY 0.85f          // per-frame decay of the clap flash (~150-200ms to fade). Lower = faster fade

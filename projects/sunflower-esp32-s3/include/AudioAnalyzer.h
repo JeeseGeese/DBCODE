@@ -40,6 +40,34 @@ bool isMicReady();
 const AudioFeatures &getAudioFeatures();
 float getNoiseFloorEstimate();
 
+// Mic Sensitivity -- a SOFTWARE mapping from measured RMS into
+// AudioFeatures.normalized, not analog microphone gain (the INMP441 is
+// digital). Rescales the effective normalization ceiling (AUDIO_MAX_RMS)
+// only; the adaptive noise floor is untouched, so raising sensitivity
+// never eliminates ambient-noise rejection, and AUDIO_CLAP_THRESHOLD
+// (an absolute RMS value) is completely unaffected -- clap detection
+// stays exactly as sensitive regardless of this setting. 1-100 (not
+// 0-100: 0 would read as "off/broken" when it's really just "extremely
+// insensitive but still active"). 50 is the default and reproduces the
+// original AUDIO_MAX_RMS-only mapping exactly, so adding this control
+// does not change Sunny's already-validated boot-time behavior. Session-
+// only -- resets to 50 on reboot, no NVS persistence yet. This is the ONE
+// canonical mic-sensitivity value: the Audio Reactive LED overlay and
+// MusicMotorController both already read AudioFeatures.normalized/
+// .envelope (derived from the same computeFeatures() calculation this
+// affects), so they share this setting automatically -- no separate
+// per-consumer sensitivity value exists or should be added.
+void setMicSensitivityPercent(uint8_t percent);  // out-of-range input is clamped, not rejected
+uint8_t getMicSensitivityPercent();
+
+// Gates the throttled '[MIC] rms=... floorAdj=... sens=... norm=...'
+// calibration line (~1 per analysis window, ~8Hz -- see
+// MIC_PRINT_INTERVAL_MS) -- for physically calibrating the sensitivity
+// mapping against real festival/home/quiet-room measurements. Independent
+// of setAudioLogEnabled()'s heartbeat/fault-warning gate above.
+void setMicDiagEnabled(bool enabled);
+bool isMicDiagEnabled();
+
 // Full diagnostic dump: current AudioFeatures plus the active tuning
 // constants. Used by Button4 double-press, the 'd' serial command, and
 // folded into 'status'. Always prints when called -- this is a deliberate,

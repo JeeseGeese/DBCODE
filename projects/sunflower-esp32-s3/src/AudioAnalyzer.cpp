@@ -30,6 +30,46 @@ static float bassLpState = 0.0f;
 // --- Adaptive noise floor ---
 static float noiseFloorEstimate = AUDIO_NOISE_FLOOR;
 
+// --- Mic Sensitivity (see AudioAnalyzer.h) ---
+static uint8_t micSensitivityPercent = 50;
+static float micSensitivityScale = 1.0f;  // cached; recomputed only on setMicSensitivityPercent()
+static bool micDiagEnabled = false;
+static unsigned long lastMicDiagPrint = 0;
+
+// Asymmetric piecewise mapping -- see Config.h's MIC_SENSITIVITY_LOW_
+// OCTAVES/HIGH_OCTAVES comment for why the two halves are calibrated
+// independently rather than mirrored. percent=50 -> scale=1.0 exactly
+// (both branches evaluate to powf(x, 0)=1 at their own boundary, so
+// there's no discontinuity at the midpoint). percent=1 (LOW/festival) ->
+// scale=2^LOW_OCTAVES (much larger ceiling -- physically calibrated
+// against a measured close-range yell, see the Config.h comment).
+// percent=100 (HIGH/quiet room) -> scale=2^-HIGH_OCTAVES (smaller
+// ceiling, less energy needed -- unchanged from first-pass, already
+// physically validated).
+static float computeMicSensitivityScale(uint8_t percent) {
+  if (percent <= 50) {
+    float t = (50.0f - (float)percent) / 49.0f;  // 0 at percent=50, 1 at percent=1
+    return powf(2.0f, t * MIC_SENSITIVITY_LOW_OCTAVES);
+  }
+  float t = ((float)percent - 50.0f) / 50.0f;  // 0 at percent=50, 1 at percent=100
+  return powf(2.0f, -t * MIC_SENSITIVITY_HIGH_OCTAVES);
+}
+
+void setMicSensitivityPercent(uint8_t percent) {
+  if (percent < 1) percent = 1;
+  if (percent > 100) percent = 100;
+  micSensitivityPercent = percent;
+  micSensitivityScale = computeMicSensitivityScale(percent);
+  Serial.printf("[MIC] Sensitivity set to %u%% (ceiling scale=%.2fx)\n", (unsigned)percent, (double)micSensitivityScale);
+}
+uint8_t getMicSensitivityPercent() { return micSensitivityPercent; }
+
+void setMicDiagEnabled(bool enabled) {
+  micDiagEnabled = enabled;
+  Serial.println(enabled ? F("[MIC DIAG] ON") : F("[MIC DIAG] OFF"));
+}
+bool isMicDiagEnabled() { return micDiagEnabled; }
+
 // --- Transient / clap edge + cooldown state ---
 static float prevEnvelope = 0.0f;
 static unsigned long lastClapEventMs = 0;
@@ -246,7 +286,13 @@ static void computeFeatures(unsigned long now, float dtSeconds) {
     noiseFloorEstimate = constrain(noiseFloorEstimate, AUDIO_NOISE_FLOOR_MIN, AUDIO_NOISE_FLOOR_MAX);
   }
 
-  float norm = (features.rms - noiseFloorEstimate) / (AUDIO_MAX_RMS - noiseFloorEstimate);
+  // Mic Sensitivity rescales the effective ceiling only -- the floor
+  // subtraction above (ambient-noise rejection) is completely unaffected.
+  // Defensively floored well above noiseFloorEstimate's own max bound
+  // (AUDIO_NOISE_FLOOR_MAX) so this can never divide by a near-zero or
+  // negative span, even at extreme sensitivity settings.
+  float effectiveMaxRms = max(AUDIO_MAX_RMS * micSensitivityScale, noiseFloorEstimate + 1000.0f);
+  float norm = (features.rms - noiseFloorEstimate) / (effectiveMaxRms - noiseFloorEstimate);
   features.normalized = constrain(norm, 0.0f, 1.0f);
 
   float rate = (features.normalized > features.envelope) ? AUDIO_ATTACK_SMOOTHING : AUDIO_RELEASE_SMOOTHING;
@@ -290,6 +336,19 @@ void updateAudioAnalyzer() {
   computeFeatures(now, dtSeconds);
   resetWindow(now);
 
+  // Mic Sensitivity calibration trace ('micdiag on') -- naturally throttled
+  // to this function's own ~MIC_PRINT_INTERVAL_MS cadence (~8Hz), no
+  // separate timer needed.
+  if (micDiagEnabled) {
+    // peak included alongside rms so a calibration pass can directly see
+    // headroom to MIC_SATURATION_THRESHOLD (raw-sample clipping) without
+    // a separate diagnostic command -- see the mic sensitivity headroom
+    // investigation in Config.h's MIC_SENSITIVITY_LOW_OCTAVES comment.
+    Serial.printf("[MIC] rms=%.0f peak=%.0f floorAdj=%.0f sens=%u norm=%d%%\n", features.rms, features.peak,
+                  features.rms - noiseFloorEstimate, (unsigned)micSensitivityPercent,
+                  (int)(features.normalized * 100.0f + 0.5f));
+  }
+
   if (now - lastHeartbeatPrint >= AUDIO_DIAG_PRINT_INTERVAL_MS) {
     // Timer keeps ticking regardless of the log toggle, so re-enabling
     // logging later doesn't immediately fire a burst from a stale timestamp.
@@ -310,6 +369,10 @@ void printAudioDiagnostics() {
   Serial.printf("  lowFrequencyEnergy=%.3f (proxy, not true FFT bass)\n", features.lowFrequencyEnergy);
   Serial.printf("  noiseFloorEstimate=%.0f (bounds [%.0f, %.0f])\n", noiseFloorEstimate,
                 (float)AUDIO_NOISE_FLOOR_MIN, (float)AUDIO_NOISE_FLOOR_MAX);
+  Serial.printf("  micSensitivityPercent=%u (ceiling scale=%.2fx, effective ceiling=%.0f) micDiag=%s\n",
+                (unsigned)micSensitivityPercent, (double)micSensitivityScale,
+                (double)max(AUDIO_MAX_RMS * micSensitivityScale, noiseFloorEstimate + 1000.0f),
+                micDiagEnabled ? "ON" : "OFF");
   Serial.println(F("[AUDIO DIAG] --- tuning constants ---"));
   Serial.printf("  AUDIO_MAX_RMS=%.0f AUDIO_CLAP_THRESHOLD=%.0f\n", (float)AUDIO_MAX_RMS, (float)AUDIO_CLAP_THRESHOLD);
   Serial.printf("  ATTACK=%.2f RELEASE=%.2f CLAP_DECAY=%.2f\n", (float)AUDIO_ATTACK_SMOOTHING,

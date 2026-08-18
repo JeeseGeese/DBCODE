@@ -505,6 +505,7 @@ static void printHelp() {
   Serial.println(F("  effects  = list base effects"));
   Serial.println(F("  overlays = list audio overlays"));
   Serial.println(F("  status   = full system status"));
+  Serial.println(F("  micdiag on|off = throttled Mic Sensitivity calibration trace (rms/floorAdj/sens/norm, ~8Hz)"));
   Serial.println(F("  motion [next|off|idle|audio|status|demo] = expressive motion (dev branch, see README)"));
   Serial.println(F("  behavior/beh [next|manual|idle|curious|listening|pondering|excited|sleeping|status|demo]"));
   Serial.println(F("           = personality-state coordinator (dev branch, see README)"));
@@ -604,8 +605,8 @@ void printStatus() {
   }
   Serial.printf("  brightness=%d%% raw=%d\n", currentBrightnessPercent, percentToRaw(currentBrightnessPercent));
   Serial.printf("  mute=%s\n", muted ? "ON" : "OFF");
-  Serial.printf("  rms=%.0f normalized=%.3f envelope=%.3f noiseFloor=%.0f\n", f.rms, f.normalized, f.envelope,
-                getNoiseFloorEstimate());
+  Serial.printf("  rms=%.0f normalized=%.3f envelope=%.3f noiseFloor=%.0f micSensitivity=%u%%\n", f.rms, f.normalized,
+                f.envelope, getNoiseFloorEstimate(), (unsigned)getMicSensitivityPercent());
   Serial.printf("  clap=%d transient=%d lowFrequencyEnergy=%.3f\n", f.clap ? 1 : 0, f.transient ? 1 : 0,
                 f.lowFrequencyEnergy);
   Serial.printf("  frameIntervalMs=%d measuredFps=%.1f\n", FRAME_INTERVAL_MS, g_measuredFps);
@@ -1098,6 +1099,13 @@ static void dispatchCommand(const char *cmd) {
   if (strcasecmp(cmd, "effects") == 0) printEffectsList();
   else if (strcasecmp(cmd, "overlays") == 0) printOverlaysList();
   else if (strcasecmp(cmd, "status") == 0) printStatus();
+  else if (strncasecmp(cmd, "micdiag", 7) == 0 && (cmd[7] == '\0' || cmd[7] == ' ')) {
+    const char *arg = cmd + 7;
+    while (*arg == ' ') arg++;
+    if (strcasecmp(arg, "on") == 0) setMicDiagEnabled(true);
+    else if (strcasecmp(arg, "off") == 0) setMicDiagEnabled(false);
+    else Serial.printf("[CMD] Unknown 'micdiag' subcommand '%s' -- try: on|off\n", arg);
+  }
   else if (strncasecmp(cmd, "motion", 6) == 0 && (cmd[6] == '\0' || cmd[6] == ' ')) dispatchMotionCommand(cmd + 6);
   else if (strncasecmp(cmd, "behavior", 8) == 0 && (cmd[8] == '\0' || cmd[8] == ' ')) dispatchBehaviorCommand(cmd + 8);
   else if (strncasecmp(cmd, "beh", 3) == 0 && (cmd[3] == '\0' || cmd[3] == ' ')) dispatchBehaviorCommand(cmd + 3);

@@ -24,6 +24,69 @@ All consumers read the same `AudioFeatures`/`AudioVisualState` — there
 is exactly one microphone-analysis pipeline in the project; nothing
 duplicates raw-sample decisions elsewhere.
 
+## Mic Sensitivity (physically calibrated 2026-08-18)
+
+A runtime-tunable SOFTWARE mapping (`AudioAnalyzer.h`'s
+`setMicSensitivityPercent()`/`getMicSensitivityPercent()`, 1-100, default
+50) — NOT analog microphone gain; the INMP441 is digital. Rescales the
+normalization ceiling (`AUDIO_MAX_RMS`) only, applied BEFORE envelope
+smoothing, so it's upstream of both consumers (`AudioVisualState.level`
+for LEDs, `AudioFeatures.normalized` for `MusicMotorController` directly)
+— one canonical mic-sensitivity value shared coherently by both, never a
+separate per-consumer copy. The adaptive noise floor and
+`AUDIO_CLAP_THRESHOLD` are both completely unaffected by this setting.
+
+Exposed on the touchscreen Status screen as a continuous slider (never
+discrete presets) with a derived FESTIVAL/HOME/QUIET region label; synced
+over the UART link via `MIC_SENSITIVITY <1-100>` / `STATE
+MIC_SENSITIVITY <pct>` / `GET_STATUS`'s `MIC_SENSITIVITY=` field. Real
+Mic Level telemetry (`MIC_LEVEL <0-100>`, throttled ~12.5Hz) reports
+`AudioFeatures.envelope` — the same post-sensitivity, already-smoothed
+value driving Sunny's actual reaction, not a separate cosmetic number.
+
+Mapping: `effectiveMaxRms = AUDIO_MAX_RMS * scale`, where `scale` is an
+**asymmetric** piecewise curve around sensitivity=50 (`scale=1.0` exactly
+there, reproducing the pre-sensitivity mapping unchanged):
+- Low half (1-50, FESTIVAL): `scale = 2^(MIC_SENSITIVITY_LOW_OCTAVES * t)`
+- High half (51-100, QUIET): `scale = 2^(-MIC_SENSITIVITY_HIGH_OCTAVES * t)`
+
+The two halves are calibrated independently (see `Config.h`'s
+`MIC_SENSITIVITY_LOW_OCTAVES`/`_HIGH_OCTAVES` comment) because the
+real-world swing needed on each side is genuinely different — a single
+symmetric range couldn't fit both.
+
+**Physical calibration evidence** (`micdiag on`, this exact device/mic,
+2026-08-18):
+
+| Source | RMS range |
+|---|---|
+| Quiet room ambient (sensitivity=50) | ~5,400 – 22,000 |
+| Mixed talking/activity (sensitivity=50) | up to ~208,000 |
+| Loud close yell (multiple trials) | ~1,360,000 – 1,795,000 |
+| Peak raw sample magnitude during yell | up to ~2,417,000 |
+| `MIC_SATURATION_THRESHOLD` (raw-sample clipping ceiling) | ~8,300,000 |
+
+Conclusion: the raw mic path had substantial remaining headroom and was
+NOT clipping during yell testing (peak stayed under a third of the
+saturation threshold; zero `[MIC] WARN: samples appear saturated` lines
+fired).
+
+First-pass tuning (`MIC_SENSITIVITY_LOW_OCTAVES` originally 1.5,
+symmetric with the high side) put the low-sensitivity ceiling at only
+~554,000 — well under the measured yell RMS, so a yell still pegged the
+meter at 100% even at minimum (FESTIVAL) sensitivity. Recalibrated to
+4.5 octaves (~22.6x) on the low side only, verified physically: the same
+yell now lands at **5-12% normalized** at sensitivity=1, leaving
+significant headroom. Sensitivity=50 (default) and the high/QUIET side
+(unchanged, `MIC_SENSITIVITY_HIGH_OCTAVES=1.5`) were both independently
+confirmed working correctly before and after this change.
+
+**NOT yet physically validated**: true festival-PA/massive-speaker SPL —
+cannot be safely reproduced in a normal room. The current low-sensitivity
+headroom is sized against a measured close yell (the loudest source
+practical to test indoors), not an actual festival measurement. Treat as
+a real future calibration pass, not a solved problem.
+
 ## Tuning guide (all constants in `include/Config.h`)
 
 - **Too sensitive in a quiet room**: raise `AUDIO_NOISE_FLOOR`, or

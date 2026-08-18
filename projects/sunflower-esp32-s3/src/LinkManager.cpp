@@ -1,5 +1,9 @@
 #include "LinkManager.h"
 
+#include "AudioAnalyzer.h"  // Mic Sensitivity setter/getter + AudioFeatures.envelope for MIC_LEVEL telemetry --
+                             // a deliberate exception to this file otherwise only calling Controls.h: mic
+                             // sensitivity/level are audio-analysis concepts AudioAnalyzer.cpp already owns,
+                             // not LED/motor/brightness output control the way everything else here is.
 #include "Controls.h"
 #include "LedEffects.h"
 
@@ -45,6 +49,19 @@ bool lastPushedAudioLed = true;  // desynced from boot default (false) -- forces
 bool audioLedEverPushed = false;
 bool lastPushedAudioMotor = true;
 bool audioMotorEverPushed = false;
+uint16_t lastPushedMicSensitivity = 0xFFFF;  // never a real percent (1-100) -- forces an initial push
+bool micSensitivityEverPushed = false;
+
+// Mic Level telemetry (see sendMicLevel() below) -- fast-changing, so it's
+// a separate periodic push, NOT the change-detection STATE pattern the
+// fields above use (a STATE-per-change would flood the link during any
+// sustained sound). Rate-capped AND change-thresholded together: only
+// sent if MIC_LEVEL_SEND_INTERVAL_MS has elapsed AND the value moved by
+// at least MIC_LEVEL_CHANGE_THRESHOLD, so silence sends nothing at all.
+uint8_t lastSentMicLevel = 0xFF;  // never a real percent (0-100) -- forces an initial send
+unsigned long lastMicLevelSendMs = 0;
+constexpr uint32_t MIC_LEVEL_SEND_INTERVAL_MS = 80;  // ~12.5Hz ceiling -- within the requested 10-15Hz telemetry rate
+constexpr uint8_t MIC_LEVEL_CHANGE_THRESHOLD = 1;    // percentage points
 
 // Bounded, explicit-reject parse of a 1-3 digit percentage (no atoi/strtol
 // on unbounded/untrusted input) -- true only for a well-formed, in-range
@@ -58,6 +75,22 @@ bool parsePercent(const char *s, uint8_t *out) {
     v = v * 10 + (s[i] - '0');
   }
   if (v < BRIGHTNESS_PERCENTS[0] || v > BRIGHTNESS_PERCENTS[NUM_BRIGHTNESS_LEVELS - 1]) return false;
+  *out = (uint8_t)v;
+  return true;
+}
+
+// Same bounded, explicit-reject digit parse as parsePercent() above, but
+// against Mic Sensitivity's own 1-100 range (not brightness's) -- kept as
+// a separate small function rather than generalizing parsePercent() with
+// a min/max parameter, per the "don't refactor beyond what's needed" rule.
+bool parseMicSensitivity(const char *s, uint8_t *out) {
+  if (!*s) return false;
+  uint16_t v = 0;
+  for (int i = 0; s[i]; i++) {
+    if (i >= 3 || s[i] < '0' || s[i] > '9') return false;
+    v = v * 10 + (s[i] - '0');
+  }
+  if (v < 1 || v > 100) return false;
   *out = (uint8_t)v;
   return true;
 }
@@ -83,11 +116,16 @@ void sendStatus() {
   // components; AUDIO_MODE is kept for compatibility but stays a DERIVED
   // read (isUserAudioModeEnabled() = AUDIO_LED && AUDIO_MOTOR) -- never a
   // third stored flag, per the permanent unified-state design rule.
+  // MIC_SENSITIVITY is configuration/state, included here like every other
+  // STATUS field; the fast-changing Mic Level is deliberately NOT here --
+  // see sendMicLevel()'s own comment for why that's a separate telemetry
+  // concept, not part of STATUS.
   snprintf(msg, sizeof(msg),
-           "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_LED=%d AUDIO_MOTOR=%d AUDIO_MODE=%d BRIGHTNESS=%u\n",
+           "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_LED=%d AUDIO_MOTOR=%d AUDIO_MODE=%d BRIGHTNESS=%u "
+           "MIC_SENSITIVITY=%u\n",
            isMuted() ? 0 : 1, BASE_EFFECT_NAMES[(uint8_t)getCurrentBaseEffect()], isMuted() ? 1 : 0,
            isAudioOverlayEnabled() ? 1 : 0, isAudioReactiveMotorEnabled() ? 1 : 0, isUserAudioModeEnabled() ? 1 : 0,
-           (unsigned)getBrightnessPercent());
+           (unsigned)getBrightnessPercent(), (unsigned)getMicSensitivityPercent());
   Serial1.print(msg);
   Serial.printf("[LINK] TX %s", msg);  // msg already ends in \n
 }
@@ -131,6 +169,26 @@ void sendAudioMotorState() {
   Serial.printf("[LINK] STATE AUDIO_MOTOR %s\n", on ? "ON" : "OFF");
   lastPushedAudioMotor = on;
   audioMotorEverPushed = true;
+}
+
+void sendMicSensitivityState() {
+  uint8_t pct = getMicSensitivityPercent();
+  Serial1.printf("STATE MIC_SENSITIVITY %u\n", (unsigned)pct);
+  Serial.printf("[LINK] STATE MIC_SENSITIVITY %u\n", (unsigned)pct);
+  lastPushedMicSensitivity = pct;
+  micSensitivityEverPushed = true;
+}
+
+// Read-only telemetry, deliberately NOT "STATE MIC_LEVEL" -- see the
+// protocol doc comment in LinkManager.h for why Mic Level is its own
+// concept (fast-changing measurement) distinct from every "STATE <FIELD>"
+// confirmed-configuration-change line above. Reports AudioFeatures.envelope
+// (the already attack/release-smoothed value both the Audio Reactive LED
+// overlay and MusicMotorController derive from) so the touchscreen shows
+// the SAME meaningful level Sunny uses internally, not a second value.
+void sendMicLevel(uint8_t pct) {
+  Serial1.printf("MIC_LEVEL %u\n", (unsigned)pct);
+  lastSentMicLevel = pct;
 }
 
 void handleLine(const char *line) {
@@ -195,6 +253,19 @@ void handleLine(const char *line) {
     Serial.printf("[LINK] RX %s\n", line);
     Serial1.print(F("ERR unrecognized AUDIO_MOTOR argument\n"));
     Serial.println(F("[LINK] TX ERR unrecognized AUDIO_MOTOR argument"));
+  } else if (strncmp(line, "MIC_SENSITIVITY ", 16) == 0) {
+    // "MIC_SENSITIVITY " is exactly 16 chars (verified: python3 -c
+    // "print(len(...))" -- this exact off-by-one class of bug already bit
+    // STATE LED_MODE once; double-checking here rather than trusting
+    // manual counting again, same as STATE BRIGHTNESS's own comment).
+    Serial.printf("[LINK] RX %s\n", line);
+    uint8_t pct;
+    if (parseMicSensitivity(line + 16, &pct)) {
+      setMicSensitivityPercent(pct);  // STATE push handled below, same single-path pattern as everything else
+    } else {
+      Serial1.print(F("ERR MIC_SENSITIVITY INVALID\n"));
+      Serial.println(F("[LINK] TX ERR MIC_SENSITIVITY INVALID"));
+    }
   } else if (line[0] != '\0') {
     Serial.printf("[LINK] RX (unrecognized) %s\n", line);
   }
@@ -245,5 +316,21 @@ void updateLinkManager(unsigned long nowMs) {
   // MotorPowerGuard stopping the motor all flow through this one check.
   if (!audioLedEverPushed || isAudioOverlayEnabled() != lastPushedAudioLed) sendAudioLedState();
   if (!audioMotorEverPushed || isAudioReactiveMotorEnabled() != lastPushedAudioMotor) sendAudioMotorState();
-  (void)nowMs;
+  // Same principle for Mic Sensitivity: a touchscreen MIC_SENSITIVITY
+  // request is currently the only source (no physical control for it),
+  // but this still goes through the shared change-detection path rather
+  // than replying inline, matching every other field here.
+  if (!micSensitivityEverPushed || getMicSensitivityPercent() != lastPushedMicSensitivity) sendMicSensitivityState();
+
+  // Mic Level telemetry -- deliberately NOT change-detection (see
+  // sendMicLevel()'s comment): rate-capped AND change-thresholded so
+  // silence sends nothing, but sustained sound updates at up to ~12.5Hz.
+  if (nowMs - lastMicLevelSendMs >= MIC_LEVEL_SEND_INTERVAL_MS) {
+    uint8_t pct = (uint8_t)constrain((int)(getAudioFeatures().envelope * 100.0f + 0.5f), 0, 100);
+    int delta = (int)pct - (int)lastSentMicLevel;
+    if (lastSentMicLevel == 0xFF || abs(delta) >= (int)MIC_LEVEL_CHANGE_THRESHOLD) {
+      lastMicLevelSendMs = nowMs;
+      sendMicLevel(pct);
+    }
+  }
 }

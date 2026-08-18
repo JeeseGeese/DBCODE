@@ -5,7 +5,9 @@
                              // sensitivity/level are audio-analysis concepts AudioAnalyzer.cpp already owns,
                              // not LED/motor/brightness output control the way everything else here is.
 #include "Controls.h"
+#include "HardwareState.h"  // LEDS_READY/MOTOR_READY/BOOT_COMPLETE -- see that header for exactly what each proves
 #include "LedEffects.h"
+#include "SpeakerTest.h"  // isSpeakerReady() -- reused directly, never duplicated
 
 // LINK layer -- Sunny body <-> touchscreen communication. Physically
 // validated 2026-08-17: 32/32 PING/PONG, 8/8 GET_STATUS, zero desyncs,
@@ -51,6 +53,26 @@ bool lastPushedAudioMotor = true;
 bool audioMotorEverPushed = false;
 uint16_t lastPushedMicSensitivity = 0xFFFF;  // never a real percent (1-100) -- forces an initial push
 bool micSensitivityEverPushed = false;
+
+// Hardware-readiness state (see HardwareState.h/AudioAnalyzer.h/
+// SpeakerTest.h for what each field genuinely proves). Same
+// change-detection STATE push pattern as everything else -- these values
+// only ever flip false->true once during boot in current firmware, so
+// this fires at most 5 times total, negligible bandwidth. NOTE: since
+// updateLinkManager() only runs from loop(), and loop() doesn't start
+// until setup()'s ~56-59s of boot diagnostics finish, in practice these
+// all become true within the same tick the link first comes alive --
+// see the diagnostic-architecture audit for the full explanation.
+bool lastPushedLedsReady = true;  // desynced from boot default (false) -- forces an initial push
+bool ledsReadyEverPushed = false;
+bool lastPushedMicReady = true;
+bool micReadyEverPushed = false;
+bool lastPushedSpeakerReady = true;
+bool speakerReadyEverPushed = false;
+bool lastPushedMotorReady = true;
+bool motorReadyEverPushed = false;
+bool lastPushedBootComplete = true;
+bool bootCompleteEverPushed = false;
 
 // Mic Level telemetry (see sendMicLevel() below) -- fast-changing, so it's
 // a separate periodic push, NOT the change-detection STATE pattern the
@@ -111,7 +133,11 @@ bool nameToBaseEffect(const char *name, BaseEffect *out) {
 }
 
 void sendStatus() {
-  char msg[160];
+  // 256, not 160: the worst-case rendered line (longest LED_MODE name,
+  // every field at its max width) measures 198 chars -- verified with
+  // python3 -c "print(len(...))" rather than trusting a guess, the same
+  // precaution this file already applies to string-offset parsing.
+  char msg[256];
   // AUDIO_LED/AUDIO_MOTOR are the two independently-addressable canonical
   // components; AUDIO_MODE is kept for compatibility but stays a DERIVED
   // read (isUserAudioModeEnabled() = AUDIO_LED && AUDIO_MOTOR) -- never a
@@ -119,13 +145,16 @@ void sendStatus() {
   // MIC_SENSITIVITY is configuration/state, included here like every other
   // STATUS field; the fast-changing Mic Level is deliberately NOT here --
   // see sendMicLevel()'s own comment for why that's a separate telemetry
-  // concept, not part of STATUS.
+  // concept, not part of STATUS. LEDS_READY/MIC_READY/SPEAKER_READY/
+  // MOTOR_READY/BOOT_COMPLETE are Phase 1 hardware-readiness state -- see
+  // HardwareState.h for exactly what each does and doesn't prove.
   snprintf(msg, sizeof(msg),
            "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_LED=%d AUDIO_MOTOR=%d AUDIO_MODE=%d BRIGHTNESS=%u "
-           "MIC_SENSITIVITY=%u\n",
+           "MIC_SENSITIVITY=%u LEDS_READY=%d MIC_READY=%d SPEAKER_READY=%d MOTOR_READY=%d BOOT_COMPLETE=%d\n",
            isMuted() ? 0 : 1, BASE_EFFECT_NAMES[(uint8_t)getCurrentBaseEffect()], isMuted() ? 1 : 0,
            isAudioOverlayEnabled() ? 1 : 0, isAudioReactiveMotorEnabled() ? 1 : 0, isUserAudioModeEnabled() ? 1 : 0,
-           (unsigned)getBrightnessPercent(), (unsigned)getMicSensitivityPercent());
+           (unsigned)getBrightnessPercent(), (unsigned)getMicSensitivityPercent(), isLedsReady() ? 1 : 0,
+           isMicReady() ? 1 : 0, isSpeakerReady() ? 1 : 0, isMotorBringupReady() ? 1 : 0, isBodyBootComplete() ? 1 : 0);
   Serial1.print(msg);
   Serial.printf("[LINK] TX %s", msg);  // msg already ends in \n
 }
@@ -189,6 +218,46 @@ void sendMicSensitivityState() {
 void sendMicLevel(uint8_t pct) {
   Serial1.printf("MIC_LEVEL %u\n", (unsigned)pct);
   lastSentMicLevel = pct;
+}
+
+// Hardware-readiness STATE pushes -- Body-only source (no display->body
+// command exists for any of these; they only ever change as a real
+// consequence of setup() reaching the relevant point). See
+// HardwareState.h/AudioAnalyzer.h/SpeakerTest.h for what each proves.
+void sendLedsReadyState() {
+  bool ready = isLedsReady();
+  Serial1.print(ready ? F("STATE LEDS_READY 1\n") : F("STATE LEDS_READY 0\n"));
+  Serial.printf("[LINK] STATE LEDS_READY %d\n", ready ? 1 : 0);
+  lastPushedLedsReady = ready;
+  ledsReadyEverPushed = true;
+}
+void sendMicReadyState() {
+  bool ready = isMicReady();
+  Serial1.print(ready ? F("STATE MIC_READY 1\n") : F("STATE MIC_READY 0\n"));
+  Serial.printf("[LINK] STATE MIC_READY %d\n", ready ? 1 : 0);
+  lastPushedMicReady = ready;
+  micReadyEverPushed = true;
+}
+void sendSpeakerReadyState() {
+  bool ready = isSpeakerReady();
+  Serial1.print(ready ? F("STATE SPEAKER_READY 1\n") : F("STATE SPEAKER_READY 0\n"));
+  Serial.printf("[LINK] STATE SPEAKER_READY %d\n", ready ? 1 : 0);
+  lastPushedSpeakerReady = ready;
+  speakerReadyEverPushed = true;
+}
+void sendMotorReadyState() {
+  bool ready = isMotorBringupReady();
+  Serial1.print(ready ? F("STATE MOTOR_READY 1\n") : F("STATE MOTOR_READY 0\n"));
+  Serial.printf("[LINK] STATE MOTOR_READY %d\n", ready ? 1 : 0);
+  lastPushedMotorReady = ready;
+  motorReadyEverPushed = true;
+}
+void sendBootCompleteState() {
+  bool complete = isBodyBootComplete();
+  Serial1.print(complete ? F("STATE BOOT_COMPLETE 1\n") : F("STATE BOOT_COMPLETE 0\n"));
+  Serial.printf("[LINK] STATE BOOT_COMPLETE %d\n", complete ? 1 : 0);
+  lastPushedBootComplete = complete;
+  bootCompleteEverPushed = true;
 }
 
 void handleLine(const char *line) {
@@ -321,6 +390,14 @@ void updateLinkManager(unsigned long nowMs) {
   // but this still goes through the shared change-detection path rather
   // than replying inline, matching every other field here.
   if (!micSensitivityEverPushed || getMicSensitivityPercent() != lastPushedMicSensitivity) sendMicSensitivityState();
+  // Hardware-readiness state: Body-only source, same change-detection
+  // pattern as everything above -- these only ever flip once during a
+  // normal boot, so this is negligible bandwidth.
+  if (!ledsReadyEverPushed || isLedsReady() != lastPushedLedsReady) sendLedsReadyState();
+  if (!micReadyEverPushed || isMicReady() != lastPushedMicReady) sendMicReadyState();
+  if (!speakerReadyEverPushed || isSpeakerReady() != lastPushedSpeakerReady) sendSpeakerReadyState();
+  if (!motorReadyEverPushed || isMotorBringupReady() != lastPushedMotorReady) sendMotorReadyState();
+  if (!bootCompleteEverPushed || isBodyBootComplete() != lastPushedBootComplete) sendBootCompleteState();
 
   // Mic Level telemetry -- deliberately NOT change-detection (see
   // sendMicLevel()'s comment): rate-capped AND change-thresholded so

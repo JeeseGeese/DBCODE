@@ -7,6 +7,7 @@
 #include "AutoShowcase.h"
 #include "Config.h"
 #include "Controls.h"
+#include "HardwareState.h"
 #include "LedEffects.h"
 #include "VisualCue.h"
 // BEGIN HARDWARE TEST
@@ -136,7 +137,7 @@ void setup() {
 
   initLedEffects();
 
-  strip.begin();
+  setLedsReady(strip.begin());  // see HardwareState.h for exactly what this does/doesn't prove
   // All brightness scaling is done explicitly in software below (see the
   // compose step in loop()), so the current power estimate reflects the
   // exact values transmitted. Keep the library's own scale at unity.
@@ -187,6 +188,10 @@ void setup() {
   motorForwardMs(250);
   delay(250);
   motorReverseMs(250);
+  // Open-loop bring-up: no current sense/encoder exists, so this proves the
+  // commands were issued without a firmware-level error, not that the
+  // motor physically moved -- see HardwareState.h.
+  setMotorBringupReady(true);
   Serial.println(F("[MOTOR] Initialization successful."));
   Serial.println(F("[MOTOR] Serial commands: 'f' = forward, 'k' = stop (single key, no Enter needed)"));
 
@@ -234,6 +239,11 @@ void setup() {
   lastFrameTime = millis();
   lastFpsReportTime = millis();
 
+  // Timing unchanged by this phase -- still reached only after the
+  // existing ~56-59s of boot diagnostics (HardwareTest/MicRetest) above.
+  // updateLinkManager() doesn't run until loop() starts, so the touchscreen
+  // has no visibility into any of this until setup() returns anyway.
+  setBodyBootComplete(true);
   Serial.println(F("[SYSTEM] Ready"));
 }
 

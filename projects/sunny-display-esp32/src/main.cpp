@@ -1468,6 +1468,48 @@ void syncMicLevel() {
   lv_label_set_text_fmt(micLevelValueLabel, "%d%%", level);
 }
 
+// Real STATUS -> Hardware (Phase 1 of the diagnostic architecture) -- see
+// LinkManager.h's protocol comment and the body's HardwareState.h for
+// exactly what each field proves. ESP32-S3 row IS the link-connectivity
+// indicator (no separate "Body Link" row, per explicit direction). The
+// other four rows show "--" (not a false READY) whenever the link is
+// down OR the specific field hasn't been confirmed yet -- e.g. during the
+// body's long boot diagnostics, when it can't answer GET_STATUS at all.
+lv_obj_t *hwEsp32Label = nullptr;
+lv_obj_t *hwLedsLabel = nullptr;
+lv_obj_t *hwMotorLabel = nullptr;
+lv_obj_t *hwMicLabel = nullptr;
+lv_obj_t *hwSpeakerLabel = nullptr;
+
+void setHardwareRowText(lv_obj_t *label, bool known, bool ready) {
+  if (!known) {
+    lv_label_set_text(label, "--");
+    lv_obj_set_style_text_color(label, lv_color_hex(COL_MUTED), 0);
+  } else if (ready) {
+    lv_label_set_text(label, "READY");
+    lv_obj_set_style_text_color(label, lv_color_hex(COL_GREEN), 0);
+  } else {
+    lv_label_set_text(label, "ERROR");
+    lv_obj_set_style_text_color(label, lv_color_hex(0xD9534F), 0);  // same red used elsewhere for error states
+  }
+}
+
+void syncHardwareStatus() {
+  if (!hwEsp32Label) return;  // screen not built yet
+  // Unconditional every call -- lv_label_set_text() is cheap and already
+  // a no-op internally when the text is unchanged; no need for our own
+  // change-detection on top of it, unlike the throttled UART sends
+  // elsewhere in this file.
+  bool linked = isBodyLinked();
+  lv_label_set_text(hwEsp32Label, linked ? "ONLINE" : "OFFLINE");
+  lv_obj_set_style_text_color(hwEsp32Label, lv_color_hex(linked ? COL_GREEN : 0xD9534F), 0);
+
+  setHardwareRowText(hwLedsLabel, linked && bodyLedsReadyKnown(), isBodyLedsReady());
+  setHardwareRowText(hwMotorLabel, linked && bodyMotorReadyKnown(), isBodyMotorReady());
+  setHardwareRowText(hwMicLabel, linked && bodyMicReadyKnown(), isBodyMicReady());
+  setHardwareRowText(hwSpeakerLabel, linked && bodySpeakerReadyKnown(), isBodySpeakerReady());
+}
+
 // "Label + value, slider underneath" -- SunnySlider (mock local values).
 void makeSliderRow(lv_obj_t *panel, const char *label, int value, int min, int max) {
   lv_obj_t *row = lv_obj_create(panel);
@@ -1492,7 +1534,11 @@ void makeSliderRow(lv_obj_t *panel, const char *label, int value, int min, int m
 }
 
 // Hardware row: "name -- detail" left, green READY right -- SunnyHardwareStatus.
-void makeHardwareRow(lv_obj_t *panel, const char *name, const char *detail) {
+// Returns the right-hand status label so callers can update it later --
+// Phase 1 replaces the previously-hardcoded "READY" with real Body
+// hardware-readiness state (see syncHardwareStatus()). Visual layout is
+// unchanged; only the status text/color source is now real.
+lv_obj_t *makeHardwareRow(lv_obj_t *panel, const char *name, const char *detail) {
   lv_obj_t *row = lv_obj_create(panel);
   lv_obj_remove_style_all(row);
   lv_obj_set_width(row, lv_pct(100));
@@ -1509,7 +1555,7 @@ void makeHardwareRow(lv_obj_t *panel, const char *name, const char *detail) {
   makeLabel(textCol, name, COL_CHARCOAL);
   makeLabel(textCol, detail, COL_MUTED);
 
-  makeLabel(row, "READY", COL_GREEN);
+  return makeLabel(row, "--", COL_MUTED);  // real value arrives via syncHardwareStatus(); "--" until then, never a false READY
 }
 
 // Three side-by-side selectable cards (LED Modes / background modes) --
@@ -1662,11 +1708,14 @@ void buildStatusScreen() {
 
   lv_obj_t *hardware = makePanel(content);
   makeLabel(hardware, "Hardware", COL_CHARCOAL);
-  makeHardwareRow(hardware, "ESP32-S3", "Controller online");
-  makeHardwareRow(hardware, "WS2812 LEDs", "36 LEDs");
-  makeHardwareRow(hardware, "DRV8833 Motor", "Driver ready");
-  makeHardwareRow(hardware, "INMP441 Mic", "Listening");
-  makeHardwareRow(hardware, "MAX98357A Amp", "Amplifier ready");
+  // ESP32-S3 row IS the connectivity indicator (ONLINE/OFFLINE via
+  // isBodyLinked()) -- deliberately no separate "Body Link" row, per
+  // explicit direction not to duplicate that on this small screen.
+  hwEsp32Label = makeHardwareRow(hardware, "ESP32-S3", "Controller");
+  hwLedsLabel = makeHardwareRow(hardware, "WS2812 LEDs", "36 LEDs");
+  hwMotorLabel = makeHardwareRow(hardware, "DRV8833 Motor", "Driver");
+  hwMicLabel = makeHardwareRow(hardware, "INMP441 Mic", "Microphone");
+  hwSpeakerLabel = makeHardwareRow(hardware, "MAX98357A Amp", "Speaker");
 
   addNavSelectionOverlay(statusScreen, 1);  // STATUS active
 }
@@ -1998,6 +2047,7 @@ void loop() {
   syncAudioToggles();          // Audio Reactive / Audio Motor + the derived AUDIO MODE ACTIVE indicator
   syncMicSensitivitySlider();  // same principle for the mic sensitivity slider (skips while actively dragged)
   syncMicLevel();              // real telemetry bar; shows OFFLINE if the link has timed out
+  syncHardwareStatus();        // Status -> Hardware: real ESP32-S3/LEDs/Motor/Mic/Speaker readiness
 
   // Development serial services: SD file provisioning ("SFX PUT ...")
   // and remote animation triggers ("SFX ANIM ...") so playback can be

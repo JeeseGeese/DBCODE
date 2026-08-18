@@ -12,7 +12,12 @@ constexpr uint32_t LINK_TIMEOUT_MS = 8000;
 bool linkEverSeen = false;
 uint32_t lastRxMs = 0;
 uint32_t lastHeartbeatMs = 0;
-char lastStatus[96] = "";
+// 224, not 96: the worst-case STATUS payload (after stripping "STATUS "
+// and the trailing newline) now runs to ~190 chars with the Phase 1
+// hardware-readiness fields added -- verified with python3 -c
+// "print(len(...))" rather than guessing; 96 would have silently
+// truncated it.
+char lastStatus[224] = "";
 bool bodyLightsOn = false;
 bool bodyLightsIsKnown = false;
 char ledMode[16] = "";
@@ -27,6 +32,16 @@ uint8_t micSensitivity = 0;
 bool micSensitivityIsKnown = false;
 uint8_t micLevel = 0;
 bool micLevelIsKnown = false;
+bool bodyLedsReady = false;
+bool bodyLedsReadyIsKnown = false;
+bool bodyMicReady = false;
+bool bodyMicReadyIsKnown = false;
+bool bodySpeakerReady = false;
+bool bodySpeakerReadyIsKnown = false;
+bool bodyMotorReady = false;
+bool bodyMotorReadyIsKnown = false;
+bool bodyBootIsComplete = false;
+bool bodyBootCompleteIsKnown = false;
 
 // Extracts "<FIELD>=0" / "<FIELD>=1" (e.g. "AUDIO_LED=") from a STATUS
 // payload. Shared by the two audio-component fields -- same shape as
@@ -150,6 +165,11 @@ bool handleLinkLine(const String &line) {
     parseMicSensitivityField(rest);
     if (parseBinaryField(rest, "AUDIO_LED=", &audioLedOn)) audioLedIsKnown = true;
     if (parseBinaryField(rest, "AUDIO_MOTOR=", &audioMotorOn)) audioMotorIsKnown = true;
+    if (parseBinaryField(rest, "LEDS_READY=", &bodyLedsReady)) bodyLedsReadyIsKnown = true;
+    if (parseBinaryField(rest, "MIC_READY=", &bodyMicReady)) bodyMicReadyIsKnown = true;
+    if (parseBinaryField(rest, "SPEAKER_READY=", &bodySpeakerReady)) bodySpeakerReadyIsKnown = true;
+    if (parseBinaryField(rest, "MOTOR_READY=", &bodyMotorReady)) bodyMotorReadyIsKnown = true;
+    if (parseBinaryField(rest, "BOOT_COMPLETE=", &bodyBootIsComplete)) bodyBootCompleteIsKnown = true;
     markLinked();
     return true;
   }
@@ -254,6 +274,44 @@ bool handleLinkLine(const String &line) {
     markLinked();
     return true;
   }
+  // Hardware-readiness STATE lines -- Body-only source, "1"/"0" not
+  // "ON"/"OFF" (matches how the body actually sends them; see
+  // LinkManager.h's protocol comment for what each field proves).
+  if (line == "STATE LEDS_READY 1" || line == "STATE LEDS_READY 0") {
+    bodyLedsReady = line.endsWith("1");
+    bodyLedsReadyIsKnown = true;
+    Serial.printf("[LINK] RX STATE LEDS_READY %d\n", bodyLedsReady ? 1 : 0);
+    markLinked();
+    return true;
+  }
+  if (line == "STATE MIC_READY 1" || line == "STATE MIC_READY 0") {
+    bodyMicReady = line.endsWith("1");
+    bodyMicReadyIsKnown = true;
+    Serial.printf("[LINK] RX STATE MIC_READY %d\n", bodyMicReady ? 1 : 0);
+    markLinked();
+    return true;
+  }
+  if (line == "STATE SPEAKER_READY 1" || line == "STATE SPEAKER_READY 0") {
+    bodySpeakerReady = line.endsWith("1");
+    bodySpeakerReadyIsKnown = true;
+    Serial.printf("[LINK] RX STATE SPEAKER_READY %d\n", bodySpeakerReady ? 1 : 0);
+    markLinked();
+    return true;
+  }
+  if (line == "STATE MOTOR_READY 1" || line == "STATE MOTOR_READY 0") {
+    bodyMotorReady = line.endsWith("1");
+    bodyMotorReadyIsKnown = true;
+    Serial.printf("[LINK] RX STATE MOTOR_READY %d\n", bodyMotorReady ? 1 : 0);
+    markLinked();
+    return true;
+  }
+  if (line == "STATE BOOT_COMPLETE 1" || line == "STATE BOOT_COMPLETE 0") {
+    bodyBootIsComplete = line.endsWith("1");
+    bodyBootCompleteIsKnown = true;
+    Serial.printf("[LINK] RX STATE BOOT_COMPLETE %d\n", bodyBootIsComplete ? 1 : 0);
+    markLinked();
+    return true;
+  }
   if (line.startsWith("ERR")) {
     Serial.printf("[LINK] RX %s\n", line.c_str());
     markLinked();  // body is still there and answering, just rejected the request
@@ -324,5 +382,16 @@ bool micSensitivityKnown() { return micSensitivityIsKnown; }
 
 uint8_t currentMicLevel() { return micLevel; }
 bool micLevelKnown() { return micLevelIsKnown; }
+
+bool isBodyLedsReady() { return bodyLedsReady; }
+bool bodyLedsReadyKnown() { return bodyLedsReadyIsKnown; }
+bool isBodyMicReady() { return bodyMicReady; }
+bool bodyMicReadyKnown() { return bodyMicReadyIsKnown; }
+bool isBodySpeakerReady() { return bodySpeakerReady; }
+bool bodySpeakerReadyKnown() { return bodySpeakerReadyIsKnown; }
+bool isBodyMotorReady() { return bodyMotorReady; }
+bool bodyMotorReadyKnown() { return bodyMotorReadyIsKnown; }
+bool isBodyBootComplete() { return bodyBootIsComplete; }
+bool bodyBootCompleteKnown() { return bodyBootCompleteIsKnown; }
 
 const char *lastBodyStatus() { return lastStatus; }

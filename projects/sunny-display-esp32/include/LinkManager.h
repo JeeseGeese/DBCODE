@@ -83,6 +83,21 @@
 //     rate -- see the body's sendMicLevel() -- deliberately excluded from
 //     GET_STATUS/STATUS since it changes far faster than configuration
 //     fields. No display->body command exists for this field.)
+//   LEDS_READY/MIC_READY/SPEAKER_READY/MOTOR_READY/BOOT_COMPLETE
+//     (body -> display only, in GET_STATUS/STATUS and unsolicited
+//     "STATE <FIELD> 1|0" on change -- Phase 1 hardware-readiness state,
+//     no display->body command exists for any of these. Each proves a
+//     SPECIFIC, narrow thing -- see the body's HardwareState.h/
+//     AudioAnalyzer.h/SpeakerTest.h for exactly what: LEDS_READY/
+//     MOTOR_READY are open-loop bring-up checks (commands issued without
+//     error, NOT physically verified movement/light -- no feedback
+//     hardware exists for either). MIC_READY/SPEAKER_READY mean their I2S
+//     path initialized, not that audio was acoustically confirmed. All
+//     five are essentially unobservable during a cold boot: the body
+//     can't process ANY UART traffic, including PING, until its ~56-59s
+//     of existing boot diagnostics finish -- see the diagnostic-
+//     architecture audit. They matter for STATUS -> Hardware and for
+//     detecting a runtime body reset while the display stays powered.)
 //   (invalid request)             -> ERR <reason>
 
 // One-time announce + initial GET_STATUS attempt. Call once from
@@ -187,6 +202,22 @@ bool micSensitivityKnown();
 // the STATE-backed getters above are -- just the most recent measurement.
 uint8_t currentMicLevel();
 bool micLevelKnown();
+
+// Body hardware-readiness state (see the protocol comment above for what
+// each field genuinely proves). Read-only, no send functions -- Body-only
+// source. Each *Known() is only meaningful once a STATUS or STATE reply
+// has actually been received; false before that (e.g. during the body's
+// long boot diagnostics, when the link can't respond to anything at all).
+bool isBodyLedsReady();
+bool bodyLedsReadyKnown();
+bool isBodyMicReady();
+bool bodyMicReadyKnown();
+bool isBodySpeakerReady();
+bool bodySpeakerReadyKnown();
+bool isBodyMotorReady();
+bool bodyMotorReadyKnown();
+bool isBodyBootComplete();
+bool bodyBootCompleteKnown();
 
 // Last-known full raw status line verbatim after "STATUS " (e.g.
 // "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0

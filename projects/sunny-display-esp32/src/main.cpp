@@ -1375,6 +1375,99 @@ void syncBodyBrightnessSlider() {
   if (bodyBrightnessValueLabel) lv_label_set_text_fmt(bodyBrightnessValueLabel, "%d%%", confirmed);
 }
 
+// Real Mic Sensitivity control -- SOFTWARE mapping on the body from
+// measured mic RMS into Sunny's normalized audio-reactive level, NOT
+// analog microphone gain (the INMP441 is digital; see LinkManager.h's
+// protocol comment). Same drag/throttle/release/sync pattern as Body
+// Brightness above -- smooth continuous slider, region label underneath
+// is a DERIVED display concept only (never a discrete preset/button).
+lv_obj_t *micSensitivitySlider = nullptr;
+lv_obj_t *micSensitivityValueLabel = nullptr;
+lv_obj_t *micSensitivityRegionLabel = nullptr;
+uint32_t lastMicSensitivitySendMs = 0;
+constexpr uint32_t MIC_SENSITIVITY_SEND_THROTTLE_MS = 100;  // within the requested ~75-150ms range
+
+// Breakpoints on the 1-100 range (adjustable after physical calibration --
+// see docs/... mic calibration notes). Low percent = LOW sensitivity =
+// needs a big, loud environment (FESTIVAL); high percent = HIGH
+// sensitivity = registers a quiet environment (QUIET).
+const char *micSensitivityRegionName(int pct) {
+  if (pct <= 30) return "FESTIVAL";
+  if (pct <= 70) return "HOME";
+  return "QUIET";
+}
+const char *micSensitivityRegionHint(int pct) {
+  if (pct <= 30) return "Massive speakers / high SPL";
+  if (pct <= 70) return "TV / stereo / consumer speakers";
+  return "Phone / conversation / low volume";
+}
+
+void updateMicSensitivityLabels(int pct) {
+  if (micSensitivityValueLabel) lv_label_set_text_fmt(micSensitivityValueLabel, "%d%%", pct);
+  if (micSensitivityRegionLabel) {
+    lv_label_set_text_fmt(micSensitivityRegionLabel, "%s -- %s", micSensitivityRegionName(pct),
+                           micSensitivityRegionHint(pct));
+  }
+}
+
+void micSensitivityDragEvent(lv_event_t *e) {
+  int val = lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e)));
+  updateMicSensitivityLabels(val);
+  uint32_t now = millis();
+  if (now - lastMicSensitivitySendMs >= MIC_SENSITIVITY_SEND_THROTTLE_MS) {
+    lastMicSensitivitySendMs = now;
+    sendMicSensitivityCommand((uint8_t)val);
+  }
+}
+
+void micSensitivityReleaseEvent(lv_event_t *e) {
+  int val = lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e)));
+  lastMicSensitivitySendMs = millis();
+  sendMicSensitivityCommand((uint8_t)val);  // guarantee the settled value is sent even if throttled just before release
+}
+
+// Cheap no-op when unchanged; never fights an in-progress drag.
+void syncMicSensitivitySlider() {
+  if (!micSensitivitySlider || !micSensitivityKnown()) return;
+  if (lv_obj_has_state(micSensitivitySlider, LV_STATE_PRESSED)) return;
+  static uint16_t lastSynced = 0xFFFF;
+  uint8_t confirmed = currentMicSensitivity();
+  if (lastSynced == confirmed) return;
+  lastSynced = confirmed;
+  lv_slider_set_value(micSensitivitySlider, confirmed, LV_ANIM_OFF);
+  updateMicSensitivityLabels(confirmed);
+}
+
+// Real Mic Level telemetry -- read-only bar, body-authoritative, updated
+// from unsolicited "MIC_LEVEL <pct>" lines (see LinkManager.h). Shows
+// OFFLINE (per the link-disconnect requirement) rather than a stale/frozen
+// number once the link has actually timed out -- isBodyLinked() already
+// decays on its own if the body goes quiet, so this piggybacks on that
+// existing mechanism instead of a second timeout.
+lv_obj_t *micLevelBar = nullptr;
+lv_obj_t *micLevelValueLabel = nullptr;
+
+void syncMicLevel() {
+  if (!micLevelBar || !micLevelValueLabel) return;
+  static bool wasOffline = true;  // starts true so the very first sync (if already linked) still updates the label
+  static uint16_t lastSynced = 0xFFFF;
+  if (!isBodyLinked() || !micLevelKnown()) {
+    if (!wasOffline) {
+      lv_label_set_text(micLevelValueLabel, "OFFLINE");
+      lv_bar_set_value(micLevelBar, 0, LV_ANIM_OFF);
+      wasOffline = true;
+      lastSynced = 0xFFFF;  // force a real refresh once the link comes back
+    }
+    return;
+  }
+  wasOffline = false;
+  uint8_t level = currentMicLevel();
+  if (lastSynced == level) return;
+  lastSynced = level;
+  lv_bar_set_value(micLevelBar, level, LV_ANIM_ON);
+  lv_label_set_text_fmt(micLevelValueLabel, "%d%%", level);
+}
+
 // "Label + value, slider underneath" -- SunnySlider (mock local values).
 void makeSliderRow(lv_obj_t *panel, const char *label, int value, int min, int max) {
   lv_obj_t *row = lv_obj_create(panel);
@@ -1523,7 +1616,34 @@ void buildStatusScreen() {
 
   lv_obj_t *microphone = makePanel(content);
   makeLabel(microphone, "Microphone", COL_CHARCOAL);
-  makeSliderRow(microphone, "Mic Sensitivity", 65, 0, 100);
+
+  // Real Mic Sensitivity -- bespoke, same reasoning as Body Light
+  // Brightness above (a generic mock makeSliderRow can't wire real
+  // send/sync callbacks or a derived region label).
+  lv_obj_t *micSensRow = lv_obj_create(microphone);
+  lv_obj_remove_style_all(micSensRow);
+  lv_obj_set_width(micSensRow, lv_pct(100));
+  lv_obj_set_height(micSensRow, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(micSensRow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(micSensRow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(micSensRow, LV_OBJ_FLAG_SCROLLABLE);
+  makeLabel(micSensRow, "Mic Sensitivity", COL_CHARCOAL);
+  micSensitivityValueLabel = makeLabel(micSensRow, "--%", COL_MUTED);  // "--" until GET_STATUS confirms real state
+
+  micSensitivitySlider = lv_slider_create(microphone);
+  lv_obj_set_width(micSensitivitySlider, lv_pct(96));
+  lv_obj_set_height(micSensitivitySlider, 10);
+  lv_slider_set_range(micSensitivitySlider, 1, 100);
+  lv_slider_set_value(micSensitivitySlider, 50, LV_ANIM_OFF);  // boot-default preview; real value arrives via link
+  lv_obj_set_style_bg_color(micSensitivitySlider, lv_color_hex(COL_SUNFLOWER), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(micSensitivitySlider, lv_color_hex(COL_ORANGE), LV_PART_KNOB);
+  lv_obj_set_ext_click_area(micSensitivitySlider, 8);
+  lv_obj_add_event_cb(micSensitivitySlider, micSensitivityDragEvent, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(micSensitivitySlider, micSensitivityReleaseEvent, LV_EVENT_RELEASED, nullptr);
+
+  micSensitivityRegionLabel = makeLabel(microphone, "HOME -- TV / stereo / consumer speakers", COL_MUTED);
+
+  // Real Mic Level -- read-only telemetry (see syncMicLevel()).
   lv_obj_t *micRow = lv_obj_create(microphone);
   lv_obj_remove_style_all(micRow);
   lv_obj_set_width(micRow, lv_pct(100));
@@ -1532,13 +1652,13 @@ void buildStatusScreen() {
   lv_obj_set_flex_align(micRow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   lv_obj_clear_flag(micRow, LV_OBJ_FLAG_SCROLLABLE);
   makeLabel(micRow, "Mic Level", COL_CHARCOAL);
-  makeLabel(micRow, "58%", COL_MUTED);
-  lv_obj_t *micBar = lv_bar_create(microphone);
-  lv_obj_set_width(micBar, lv_pct(96));
-  lv_obj_set_height(micBar, 10);
-  lv_bar_set_range(micBar, 0, 100);
-  lv_bar_set_value(micBar, 58, LV_ANIM_OFF);
-  lv_obj_set_style_bg_color(micBar, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
+  micLevelValueLabel = makeLabel(micRow, "--%", COL_MUTED);
+  micLevelBar = lv_bar_create(microphone);
+  lv_obj_set_width(micLevelBar, lv_pct(96));
+  lv_obj_set_height(micLevelBar, 10);
+  lv_bar_set_range(micLevelBar, 0, 100);
+  lv_bar_set_value(micLevelBar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(micLevelBar, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
 
   lv_obj_t *hardware = makePanel(content);
   makeLabel(hardware, "Hardware", COL_CHARCOAL);
@@ -1876,6 +1996,8 @@ void loop() {
   syncLedModeGrid();       // same principle for the 9-mode LED picker
   syncBodyBrightnessSlider();  // same principle for the brightness slider (skips while actively dragged)
   syncAudioToggles();          // Audio Reactive / Audio Motor + the derived AUDIO MODE ACTIVE indicator
+  syncMicSensitivitySlider();  // same principle for the mic sensitivity slider (skips while actively dragged)
+  syncMicLevel();              // real telemetry bar; shows OFFLINE if the link has timed out
 
   // Development serial services: SD file provisioning ("SFX PUT ...")
   // and remote animation triggers ("SFX ANIM ...") so playback can be

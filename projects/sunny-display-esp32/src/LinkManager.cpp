@@ -23,6 +23,10 @@ bool audioLedOn = false;
 bool audioLedIsKnown = false;
 bool audioMotorOn = false;
 bool audioMotorIsKnown = false;
+uint8_t micSensitivity = 0;
+bool micSensitivityIsKnown = false;
+uint8_t micLevel = 0;
+bool micLevelIsKnown = false;
 
 // Extracts "<FIELD>=0" / "<FIELD>=1" (e.g. "AUDIO_LED=") from a STATUS
 // payload. Shared by the two audio-component fields -- same shape as
@@ -87,6 +91,28 @@ void parseBrightnessField(const String &statusRest) {
   bodyBrightness = (uint8_t)v;
   bodyBrightnessIsKnown = true;
 }
+
+// Extracts "MIC_SENSITIVITY=<1-3 digits>" from a STATUS payload -- same
+// bounded, digits-only shape as parseBrightnessField() above (1-100
+// range; a bare 0 is rejected, matching the body's own 1-100 range).
+void parseMicSensitivityField(const String &statusRest) {
+  int idx = statusRest.indexOf("MIC_SENSITIVITY=");
+  if (idx < 0) return;
+  // "MIC_SENSITIVITY=" is exactly 16 chars (verified: python3 -c
+  // "print(len(...))" -- this off-by-one class of bug already bit STATE
+  // LED_MODE once; double-checking rather than trusting manual counting).
+  int start = idx + 16;
+  uint16_t v = 0;
+  int i = start;
+  for (; i < (int)statusRest.length() && i < start + 3; i++) {
+    char c = statusRest[i];
+    if (c < '0' || c > '9') break;
+    v = v * 10 + (c - '0');
+  }
+  if (i == start || v < 1 || v > 100) return;
+  micSensitivity = (uint8_t)v;
+  micSensitivityIsKnown = true;
+}
 }  // namespace
 
 void initLinkManager() {
@@ -121,6 +147,7 @@ bool handleLinkLine(const String &line) {
     parseBodyLightsField(rest);
     parseLedModeField(rest);
     parseBrightnessField(rest);
+    parseMicSensitivityField(rest);
     if (parseBinaryField(rest, "AUDIO_LED=", &audioLedOn)) audioLedIsKnown = true;
     if (parseBinaryField(rest, "AUDIO_MOTOR=", &audioMotorOn)) audioMotorIsKnown = true;
     markLinked();
@@ -165,6 +192,50 @@ bool handleLinkLine(const String &line) {
       Serial.printf("[LINK] RX STATE BRIGHTNESS %u\n", (unsigned)bodyBrightness);
     } else {
       Serial.printf("[LINK] RX STATE BRIGHTNESS (malformed) %s\n", line.c_str());
+    }
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("STATE MIC_SENSITIVITY ")) {
+    // "STATE MIC_SENSITIVITY " is exactly 22 chars (verified: python3 -c
+    // "print(len(...))" -- same off-by-one precaution as STATE BRIGHTNESS).
+    uint16_t v = 0;
+    bool any = false;
+    for (int i = 22; i < (int)line.length() && i < 25; i++) {
+      char c = line[i];
+      if (c < '0' || c > '9') break;
+      v = v * 10 + (c - '0');
+      any = true;
+    }
+    if (any && v >= 1 && v <= 100) {
+      micSensitivity = (uint8_t)v;
+      micSensitivityIsKnown = true;
+      Serial.printf("[LINK] RX STATE MIC_SENSITIVITY %u\n", (unsigned)micSensitivity);
+    } else {
+      Serial.printf("[LINK] RX STATE MIC_SENSITIVITY (malformed) %s\n", line.c_str());
+    }
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("MIC_LEVEL ")) {
+    // Read-only telemetry, NOT a "STATE ..." line -- see the protocol doc
+    // comment in LinkManager.h. "MIC_LEVEL " is exactly 10 chars
+    // (verified). Deliberately does NOT call markLinked() on its own
+    // separate cadence concern -- it already does via the shared
+    // link-alive check below like every other recognized line, so a
+    // steady stream of MIC_LEVEL updates alone is enough to prove the
+    // link is healthy even if nothing else changes.
+    uint16_t v = 0;
+    bool any = false;
+    for (int i = 10; i < (int)line.length() && i < 13; i++) {
+      char c = line[i];
+      if (c < '0' || c > '9') break;
+      v = v * 10 + (c - '0');
+      any = true;
+    }
+    if (any && v <= 100) {
+      micLevel = (uint8_t)v;
+      micLevelIsKnown = true;
     }
     markLinked();
     return true;
@@ -226,6 +297,11 @@ void sendAudioMotorCommand(bool on) {
   Serial.printf("[LINK] TX AUDIO_MOTOR %s\n", on ? "ON" : "OFF");
 }
 
+void sendMicSensitivityCommand(uint8_t pct) {
+  Serial.printf("MIC_SENSITIVITY %u\n", (unsigned)pct);
+  Serial.printf("[LINK] TX MIC_SENSITIVITY %u\n", (unsigned)pct);
+}
+
 bool isBodyLinked() { return linkEverSeen && (millis() - lastRxMs) < LINK_TIMEOUT_MS; }
 
 bool isBodyLightsOn() { return bodyLightsOn; }
@@ -242,5 +318,11 @@ bool audioLedKnown() { return audioLedIsKnown; }
 
 bool isAudioMotorOn() { return audioMotorOn; }
 bool audioMotorKnown() { return audioMotorIsKnown; }
+
+uint8_t currentMicSensitivity() { return micSensitivity; }
+bool micSensitivityKnown() { return micSensitivityIsKnown; }
+
+uint8_t currentMicLevel() { return micLevel; }
+bool micLevelKnown() { return micLevelIsKnown; }
 
 const char *lastBodyStatus() { return lastStatus; }

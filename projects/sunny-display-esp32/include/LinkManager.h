@@ -68,6 +68,21 @@
 //     two STATE pushes, one per component, from that single gesture.
 //     AUDIO_MODE in STATUS/GET_STATUS is a DERIVED convenience field
 //     (AUDIO_LED && AUDIO_MOTOR), never a third stored state.)
+//   MIC_SENSITIVITY <1-100>       -> STATE MIC_SENSITIVITY <pct>
+//     (SOFTWARE mapping from measured mic RMS into Sunny's normalized
+//     audio-reactive level, NOT analog microphone gain -- the INMP441 is
+//     digital. Shared by the Audio Reactive LED overlay and
+//     MusicMotorController, which already read the same canonical
+//     normalized level this rescales -- one sensitivity value affects
+//     both coherently. Configuration/state, like BODY_BRIGHTNESS above;
+//     also included in GET_STATUS. Body also sends STATE MIC_SENSITIVITY
+//     unsolicited on any change.)
+//   MIC_LEVEL <0-100>             (body -> display only, UNSOLICITED)
+//     (Read-only telemetry, not a STATE line and not requestable: the
+//     body's current normalized audio-reactive level, sent at a throttled
+//     rate -- see the body's sendMicLevel() -- deliberately excluded from
+//     GET_STATUS/STATUS since it changes far faster than configuration
+//     fields. No display->body command exists for this field.)
 //   (invalid request)             -> ERR <reason>
 
 // One-time announce + initial GET_STATUS attempt. Call once from
@@ -153,8 +168,27 @@ void sendAudioMotorCommand(bool on);
 bool isAudioMotorOn();
 bool audioMotorKnown();
 
+// Sends "MIC_SENSITIVITY <pct>\n" (pct 1-100). Logs
+// "[LINK] TX MIC_SENSITIVITY <pct>". Does NOT optimistically update
+// currentMicSensitivity() -- waits for the body's STATE reply, same as
+// sendBodyBrightnessCommand().
+void sendMicSensitivityCommand(uint8_t pct);
+
+// The body's last CONFIRMED Mic Sensitivity percentage (0 if unknown --
+// check micSensitivityKnown() first), from a STATUS or STATE reply --
+// never from an unconfirmed request.
+uint8_t currentMicSensitivity();
+bool micSensitivityKnown();
+
+// The body's last received Mic Level telemetry (0-100), from an
+// unsolicited "MIC_LEVEL <pct>" line -- read-only, no send function
+// exists for this field (see the protocol comment above). 0 if never
+// received; check micLevelKnown() first. Not "confirmed state" the way
+// the STATE-backed getters above are -- just the most recent measurement.
+uint8_t currentMicLevel();
+bool micLevelKnown();
+
 // Last-known full raw status line verbatim after "STATUS " (e.g.
 // "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0
-// BRIGHTNESS=62"). Empty if never received. Kept for future fields
-// (LED_MODE/AUDIO_MODE/BRIGHTNESS) not yet consumed by any UI control.
+// BRIGHTNESS=62 MIC_SENSITIVITY=50"). Empty if never received.
 const char *lastBodyStatus();

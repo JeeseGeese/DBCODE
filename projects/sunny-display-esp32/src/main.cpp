@@ -13,7 +13,7 @@
 #include "sunny_rage_frames.h"
 #include "sunny_railrider_frames.h"
 #include "sunny_stage_cues.h"  // approved timing/offsets only -- frame PIXELS live on microSD
-#include "LinkManager.h"       // PLANNED/NOT YET WIRED -- see docs/V1.2.5_TOUCHSCREEN_VALIDATION.md §11
+#include "LinkManager.h"       // body <-> display link -- fully wired; see LinkManager.h's protocol comment
 
 // ---------------------------------------------------------------------------
 // TEMPORARY — V1.2.3 three-screen UI (2026-08-16, uncommitted).
@@ -1818,114 +1818,135 @@ void showDiagScreen() {
   lv_screen_load(diagScreen);
 }
 
-// ---- 60-second loading sequence ----
-// Timing/stages/progress keyframes ported VERBATIM from the approved
-// SunnyUI boot sequence (src/animations/sunnyBootSequence.js, SunnyUI
-// commit ed279a7): one continuous 60,000ms composition, one status
-// message at a time above a loading bar driven by an eased keyframe
-// table. The "Sunny by Do Better Design" logo is the loading screen's
-// dedicated foreground element and never appears during normal runtime.
-// No nav hitboxes exist on this screen, so touch cannot leave loading;
-// on completion it hands off to HOME and deletes itself.
-constexpr uint32_t BOOT_DURATION_MS = 60000;
-
-struct BootStage {
-  const char *text;
-  uint32_t from;
+// ---- Real, event-driven loading sequence (2026-08 boot-architecture
+// redesign) ----
+// Visual chrome (black bg, logo, major-label position, progress bar
+// position/size/colors) is UNCHANGED from the originally-approved 60s
+// placeholder -- only the DRIVING MECHANISM changed: stages now advance
+// on the Body's real hardware-readiness STATE pushes (isBodyLedsReady()/
+// isBodyMicReady()/isBodyMotorReady()/isBodyBootComplete(), see
+// LinkManager.h) instead of a fixed local timer. A new small secondary
+// label (below the bar) shows a truthful one-line technical detail for
+// the current stage.
+//
+// Real event clustering (see the body's BootSequence.cpp): LEDS_READY
+// and SPEAKER_READY arrive together (both resolve during the body's
+// always-fast synchronous init, before its first loop() tick); MOTOR_
+// READY and BOOT_COMPLETE also arrive together (both resolve at the end
+// of the short motor bring-up check). Only 3 genuinely distinct real
+// moments exist after the initial "waiting for Body" state -- this stage
+// table reflects that honestly (SPEAKER folded into the LEDs stage's
+// secondary text) rather than inventing extra stages nothing real drives.
+// A MIN_STAGE_DWELL_MS floor keeps each stage legible even when the
+// underlying event fires faster than a human can read (the CLAIM stays
+// true for the whole dwell -- this is a presentation floor, not stalling
+// on an unfinished check).
+enum class LoadingStage : uint8_t { WAITING_FOR_BODY, LEDS, MIC, MOTOR, COMPLETE };
+struct LoadingStageInfo {
+  const char *majorText;
+  const char *secondaryText;
+  int progressPct;
 };
-constexpr BootStage BOOT_STAGES[] = {
-    {"Booting.....", 0},
-    {"LEDS Initializing...", 5000},
-    {"Running Diag....", 14000},
-    {"Engaging Motor.....", 23000},
-    {"Testing Speaker.....", 33000},
-    {"Photosynthesizing...", 43000},
-    {"Complete", 57900},
+// Secondary text kept short (~15-21 chars each) on purpose -- see
+// loadingSecondaryLabel's own comment in showLoadingScreen() for the
+// actual measured screen-width constraint this must fit inside. Full
+// engineering detail (GPIO pins, I2S config, etc.) belongs in DIAG, not
+// here -- Loading stays glanceable.
+constexpr LoadingStageInfo LOADING_STAGES[] = {
+    {"Booting.....", "Waiting for Body link", 5},
+    {"Waking the Petals...", "LEDs + audio ready", 30},
+    {"Opening Sunny's Ears...", "Mic signal detected", 55},
+    {"Stretching the Stem...", "Motor check passed", 85},
+    {"Complete", "All systems ready", 100},
 };
-constexpr int BOOT_STAGE_COUNT = sizeof(BOOT_STAGES) / sizeof(BOOT_STAGES[0]);
 
-enum class BootEase : uint8_t { Linear, InOutSine, OutSine, OutQuart, OutCubic };
-struct BootKey {
-  uint32_t t;
-  float pct;
-  BootEase ease;
-};
-constexpr BootKey BOOT_KEYS[] = {
-    {0, 0, BootEase::Linear},        {1000, 0, BootEase::Linear},
-    {5000, 8, BootEase::InOutSine},  {14000, 23, BootEase::OutQuart},
-    {16000, 28, BootEase::InOutSine},{16600, 28, BootEase::Linear},
-    {18600, 32, BootEase::InOutSine},{19200, 32, BootEase::Linear},
-    {21000, 35, BootEase::InOutSine},{21600, 35, BootEase::Linear},
-    {23000, 38, BootEase::InOutSine},{25000, 41, BootEase::InOutSine},
-    {32600, 55, BootEase::OutSine},  {33000, 55, BootEase::Linear},
-    {38000, 64, BootEase::InOutSine},{43000, 72, BootEase::InOutSine},
-    {52000, 90, BootEase::OutSine},  {53600, 94, BootEase::InOutSine},
-    {55000, 96, BootEase::InOutSine},{56200, 98, BootEase::InOutSine},
-    {57000, 98, BootEase::Linear},   {57900, 100, BootEase::OutCubic},
-};
-constexpr int BOOT_KEY_COUNT = sizeof(BOOT_KEYS) / sizeof(BOOT_KEYS[0]);
-
-float bootEase(BootEase ease, float t) {
-  switch (ease) {
-    case BootEase::InOutSine: return -(cosf(PI * t) - 1.0f) / 2.0f;
-    case BootEase::OutSine: return sinf((t * PI) / 2.0f);
-    case BootEase::OutQuart: return 1.0f - powf(1.0f - t, 4.0f);
-    case BootEase::OutCubic: return 1.0f - powf(1.0f - t, 3.0f);
-    default: return t;
-  }
-}
-
-float bootProgressAt(uint32_t ms) {
-  if (ms <= BOOT_KEYS[0].t) return BOOT_KEYS[0].pct;
-  for (int i = 1; i < BOOT_KEY_COUNT; i++) {
-    if (ms <= BOOT_KEYS[i].t) {
-      const BootKey &a = BOOT_KEYS[i - 1], &b = BOOT_KEYS[i];
-      float p = (b.t == a.t) ? 1.0f : (float)(ms - a.t) / (float)(b.t - a.t);
-      if (p < 0) p = 0;
-      if (p > 1) p = 1;
-      return a.pct + (b.pct - a.pct) * bootEase(b.ease, p);
-    }
-  }
-  return 100.0f;
-}
+constexpr uint32_t LOADING_STAGE_MIN_DWELL_MS = 400;  // legibility floor, not a fake wait -- see comment above
+// Degraded-mode fallback: if the Body never reaches BOOT_COMPLETE within
+// this window (P2 disconnected, standalone mode, or a genuinely slow
+// boot), stop waiting and continue into Home anyway -- Loading must never
+// hang forever on a link that may not exist (see the permanent
+// standalone-mode design rule). Generous relative to the NEW short body
+// boot (~1-2s total when linked), but nowhere near the old 60s.
+constexpr uint32_t LOADING_LINK_TIMEOUT_MS = 10000;
 
 lv_obj_t *loadingScreen = nullptr;
 lv_obj_t *loadingLabel = nullptr;
+lv_obj_t *loadingSecondaryLabel = nullptr;
 lv_obj_t *loadingBar = nullptr;
 uint32_t bootStartMs = 0;
-int bootStageIndex = -1;
+LoadingStage loadingStage = LoadingStage::WAITING_FOR_BODY;
+uint32_t loadingStageEnteredMs = 0;
+bool loadingDegraded = false;
+
+void enterLoadingStage(LoadingStage stage, uint32_t now) {
+  loadingStage = stage;
+  loadingStageEnteredMs = now;
+  const LoadingStageInfo &info = LOADING_STAGES[(int)stage];
+  lv_label_set_text(loadingLabel, info.majorText);
+  lv_obj_align(loadingLabel, LV_ALIGN_TOP_MID, 0, 166);
+  lv_label_set_text(loadingSecondaryLabel, info.secondaryText);
+  lv_obj_align(loadingSecondaryLabel, LV_ALIGN_TOP_MID, 0, 212);
+  lv_bar_set_value(loadingBar, info.progressPct, LV_ANIM_ON);
+  Serial.printf("[BOOT] %s -- %s\n", info.majorText, info.secondaryText);
+}
 
 void bootTimerCallback(lv_timer_t *timer) {
-  uint32_t elapsed = millis() - bootStartMs;
+  uint32_t now = millis();
+  uint32_t elapsed = now - bootStartMs;
+  uint32_t dwell = now - loadingStageEnteredMs;
 
-  int stage = 0;
-  for (int i = 0; i < BOOT_STAGE_COUNT; i++)
-    if (elapsed >= BOOT_STAGES[i].from) stage = i;
-  if (stage != bootStageIndex) {
-    bootStageIndex = stage;
-    lv_label_set_text(loadingLabel, BOOT_STAGES[stage].text);
-    lv_obj_align(loadingLabel, LV_ALIGN_TOP_MID, 0, 166);
-    Serial.printf("[BOOT] %s\n", BOOT_STAGES[stage].text);
-  }
-  lv_bar_set_value(loadingBar, (int)(bootProgressAt(elapsed) + 0.5f), LV_ANIM_OFF);
-
-  if (elapsed >= BOOT_DURATION_MS + 500) {
-    lv_timer_delete(timer);
-    Serial.println(F("[BOOT] loading complete -- handing off to HOME"));
-    bool staged = prepareStagePowerOn();  // dark first frame ready BEFORE Home is visible
-    showHomeScreen();
-    lv_obj_delete(loadingScreen);
-    loadingScreen = nullptr;
-    loadingLabel = nullptr;
-    loadingBar = nullptr;
-    if (staged) {
-      beginStagePowerOn();
-    } else {  // safe fallback: full-lit header, no animation
-      ensureAnimationBuffers();
-      stagePowerOnDone = true;
-      Serial.println(F("[STAGE] power-on complete"));
-      startIdleAnimation();
+  if (loadingStage != LoadingStage::COMPLETE && dwell >= LOADING_STAGE_MIN_DWELL_MS) {
+    switch (loadingStage) {
+      case LoadingStage::WAITING_FOR_BODY:
+        if (bodyLedsReadyKnown() && isBodyLedsReady()) enterLoadingStage(LoadingStage::LEDS, now);
+        break;
+      case LoadingStage::LEDS:
+        if (bodyMicReadyKnown() && isBodyMicReady()) enterLoadingStage(LoadingStage::MIC, now);
+        break;
+      case LoadingStage::MIC:
+        if (bodyMotorReadyKnown() && isBodyMotorReady()) enterLoadingStage(LoadingStage::MOTOR, now);
+        break;
+      case LoadingStage::MOTOR:
+        if (bodyBootCompleteKnown() && isBodyBootComplete()) enterLoadingStage(LoadingStage::COMPLETE, now);
+        break;
+      default: break;
     }
+  }
+
+  // Degraded/timeout fallback -- see LOADING_LINK_TIMEOUT_MS's comment.
+  // Fires at most once; Loading then finishes shortly after regardless of
+  // real Body state, so the display never hangs waiting for a link that
+  // may not exist.
+  if (!loadingDegraded && loadingStage != LoadingStage::COMPLETE && elapsed >= LOADING_LINK_TIMEOUT_MS) {
+    loadingDegraded = true;
+    lv_label_set_text(loadingLabel, "Body Offline");
+    lv_obj_align(loadingLabel, LV_ALIGN_TOP_MID, 0, 166);
+    lv_label_set_text(loadingSecondaryLabel, "Standalone mode");
+    lv_obj_align(loadingSecondaryLabel, LV_ALIGN_TOP_MID, 0, 212);
+    lv_bar_set_value(loadingBar, 100, LV_ANIM_ON);
+    Serial.println(F("[BOOT] Body did not reach BOOT_COMPLETE in time -- continuing in standalone mode"));
+  }
+
+  bool genuinelyDone = (loadingStage == LoadingStage::COMPLETE && dwell >= LOADING_STAGE_MIN_DWELL_MS);
+  bool degradedDone = (loadingDegraded && (now - loadingStageEnteredMs) >= 1500);
+  if (!genuinelyDone && !degradedDone) return;
+
+  lv_timer_delete(timer);
+  Serial.println(F("[BOOT] loading complete -- handing off to HOME"));
+  bool staged = prepareStagePowerOn();  // dark first frame ready BEFORE Home is visible
+  showHomeScreen();
+  lv_obj_delete(loadingScreen);
+  loadingScreen = nullptr;
+  loadingLabel = nullptr;
+  loadingSecondaryLabel = nullptr;
+  loadingBar = nullptr;
+  if (staged) {
+    beginStagePowerOn();
+  } else {  // safe fallback: full-lit header, no animation
+    ensureAnimationBuffers();
+    stagePowerOnDone = true;
+    Serial.println(F("[STAGE] power-on complete"));
+    startIdleAnimation();
   }
 }
 
@@ -1940,9 +1961,21 @@ void showLoadingScreen() {
   lv_obj_set_pos(logo, 30, 24);  // 260x87, top-center -- the branding moment
 
   loadingLabel = lv_label_create(loadingScreen);
-  lv_label_set_text(loadingLabel, BOOT_STAGES[0].text);
   lv_obj_set_style_text_color(loadingLabel, lv_color_hex(0xFFFFFF), 0);
   lv_obj_align(loadingLabel, LV_ALIGN_TOP_MID, 0, 166);
+
+  loadingSecondaryLabel = lv_label_create(loadingScreen);
+  lv_obj_set_style_text_color(loadingSecondaryLabel, lv_color_hex(0x999999), 0);  // muted -- secondary detail, below the bar
+  // Constrained to the SAME 240px safe content width the progress bar
+  // below already uses (measured against this screen's own established
+  // 320px-minus-40px-margins zone), with center alignment and wrap as a
+  // safety net -- guarantees no left/right clipping regardless of exact
+  // Montserrat-14 glyph widths, even though the shortened stage strings
+  // (see LOADING_STAGES) are chosen to comfortably fit on one line.
+  lv_obj_set_width(loadingSecondaryLabel, 240);
+  lv_obj_set_style_text_align(loadingSecondaryLabel, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_long_mode(loadingSecondaryLabel, LV_LABEL_LONG_WRAP);
+  lv_obj_align(loadingSecondaryLabel, LV_ALIGN_TOP_MID, 0, 212);
 
   loadingBar = lv_bar_create(loadingScreen);
   lv_obj_set_size(loadingBar, 240, 10);
@@ -1953,9 +1986,10 @@ void showLoadingScreen() {
   lv_obj_set_style_bg_color(loadingBar, lv_color_hex(COL_SUNFLOWER), LV_PART_INDICATOR);
 
   lv_screen_load(loadingScreen);
-  Serial.println(F("[SCREEN] LOADING (approved 60s boot sequence, logo showcase)"));
+  Serial.println(F("[SCREEN] LOADING (real Body-event-driven boot sequence, logo showcase)"));
   bootStartMs = millis();
-  bootStageIndex = -1;
+  loadingDegraded = false;
+  enterLoadingStage(LoadingStage::WAITING_FOR_BODY, bootStartMs);
   lv_timer_create(bootTimerCallback, 100, nullptr);
 }
 }  // namespace
@@ -2030,9 +2064,10 @@ void setup() {
   printDisplayManagerStatus();
   printTouchManagerStatus();
 
-  // PLANNED body-controller link (V1.2.6, not yet wired): starts a second,
-  // independent UART -- never gates or blocks any UI/animation code above.
-  // If nothing is physically connected, this is a silent no-op forever.
+  // Body-controller link: starts a second, independent UART -- never
+  // gates or blocks any UI/animation code above. If nothing is physically
+  // connected, isBodyLinked() simply stays false forever (fully-supported
+  // standalone mode) -- see showLoadingScreen()'s degraded-mode fallback.
   initLinkManager();
 }
 

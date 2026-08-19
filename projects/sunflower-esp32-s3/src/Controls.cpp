@@ -9,6 +9,13 @@
 #include "MotorPwmCalibration.h"
 #include "SpeakerTest.h"
 #include "VisualCue.h"
+// BEGIN HARDWARE TEST / MIC RETEST service commands (see main.cpp's
+// setup() comment -- these no longer auto-run at boot; 'hardwaretest run'
+// and 'micretest run' below invoke them on demand instead).
+#include "HardwareTest.h"
+#include "MicRetest.h"
+#include <Adafruit_NeoPixel.h>
+// END HARDWARE TEST / MIC RETEST service commands
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +24,10 @@
 // 'status' command. Documented cross-file coupling for one lightweight
 // value rather than a full getter API.
 extern float g_measuredFps;
+// The one NeoPixel strip object, owned/constructed by main.cpp; read here
+// only to pass into runHardwareTestSequence() for the 'hardwaretest run'
+// service command. Same cross-file coupling pattern as g_measuredFps above.
+extern Adafruit_NeoPixel strip;
 
 // --- Selection state ---
 static BaseEffect currentBaseEffect = BaseEffect::PETAL_BREATHE;
@@ -506,6 +517,8 @@ static void printHelp() {
   Serial.println(F("  overlays = list audio overlays"));
   Serial.println(F("  status   = full system status"));
   Serial.println(F("  micdiag on|off = throttled Mic Sensitivity calibration trace (rms/floorAdj/sens/norm, ~8Hz)"));
+  Serial.println(F("  hardwaretest run = deep LED/mic hardware test (~25s, blocking) -- service tool, no longer auto-run at boot"));
+  Serial.println(F("  micretest run    = deep 5-phase mic retest (~30s, blocking) -- service tool, no longer auto-run at boot"));
   Serial.println(F("  motion [next|off|idle|audio|status|demo] = expressive motion (dev branch, see README)"));
   Serial.println(F("  behavior/beh [next|manual|idle|curious|listening|pondering|excited|sleeping|status|demo]"));
   Serial.println(F("           = personality-state coordinator (dev branch, see README)"));
@@ -1105,6 +1118,21 @@ static void dispatchCommand(const char *cmd) {
     if (strcasecmp(arg, "on") == 0) setMicDiagEnabled(true);
     else if (strcasecmp(arg, "off") == 0) setMicDiagEnabled(false);
     else Serial.printf("[CMD] Unknown 'micdiag' subcommand '%s' -- try: on|off\n", arg);
+  }
+  // Deep diagnostics, on demand only (see main.cpp's setup() comment) --
+  // 'run' is the only subcommand; no timing/state dependency on normal
+  // boot, safe to invoke any time nothing else owns the motor/strip.
+  else if (strncasecmp(cmd, "hardwaretest", 12) == 0 && (cmd[12] == '\0' || cmd[12] == ' ')) {
+    const char *arg = cmd + 12;
+    while (*arg == ' ') arg++;
+    if (strcasecmp(arg, "run") == 0) runHardwareTestSequence(strip);
+    else Serial.printf("[CMD] Unknown 'hardwaretest' subcommand '%s' -- try: run\n", arg);
+  }
+  else if (strncasecmp(cmd, "micretest", 9) == 0 && (cmd[9] == '\0' || cmd[9] == ' ')) {
+    const char *arg = cmd + 9;
+    while (*arg == ' ') arg++;
+    if (strcasecmp(arg, "run") == 0) runMicRetest();
+    else Serial.printf("[CMD] Unknown 'micretest' subcommand '%s' -- try: run\n", arg);
   }
   else if (strncasecmp(cmd, "motion", 6) == 0 && (cmd[6] == '\0' || cmd[6] == ' ')) dispatchMotionCommand(cmd + 6);
   else if (strncasecmp(cmd, "behavior", 8) == 0 && (cmd[8] == '\0' || cmd[8] == ' ')) dispatchBehaviorCommand(cmd + 8);

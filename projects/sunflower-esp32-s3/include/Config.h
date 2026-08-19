@@ -122,6 +122,14 @@ constexpr int MIC_I2S_SLOT_INDEX = 0;  // 0 = first word in each RX pair, 1 = se
 // see AudioAnalyzer.cpp's captureSamples().
 constexpr int MIC_RX_TRACE_CALL_COUNT = 5;
 
+// Bounded duration of AudioAnalyzer.h's runMicQuickCheck() -- Sunny's
+// normal-boot short mic self-check (part of the 2026-08 boot-architecture
+// redesign; NOT the deeper ~20-30s HardwareTest/MicRetest diagnostics,
+// which remain available on demand). Long enough to reliably see at
+// least one real I2S read at this sample rate/buffer size; short enough
+// to keep normal boot fast.
+constexpr uint32_t MIC_QUICK_CHECK_MS = 350;
+
 // ============================================================================
 // Button timing
 // ============================================================================

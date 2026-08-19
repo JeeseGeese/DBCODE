@@ -36,9 +36,24 @@ bool initAudioAnalyzer();
 // regardless of what's being rendered.
 void updateAudioAnalyzer();
 
+// isMicReady() proves the I2S driver initialized (set inside
+// initAudioAnalyzer()) UNTIL runMicQuickCheck() is called -- after that,
+// it also requires real non-zero samples having actually been observed.
+// See runMicQuickCheck()'s own comment.
 bool isMicReady();
 const AudioFeatures &getAudioFeatures();
 float getNoiseFloorEstimate();
+
+// Short (bounded, ~MIC_QUICK_CHECK_MS) BLOCKING read loop -- part of
+// Sunny's normal-boot short self-check (see the boot-architecture
+// redesign), NOT a replacement for the deeper HardwareTest/MicRetest
+// diagnostics (still available on demand, see main.cpp's service
+// commands). Upgrades isMicReady()'s claim from "I2S initialized" to
+// "I2S initialized AND real non-zero samples were actually observed" --
+// if no non-zero sample arrives within the window, downgrades micReady
+// to false (with a one-line WARNING) rather than leaving a false claim.
+// Call once, after initAudioAnalyzer() has already succeeded.
+void runMicQuickCheck();
 
 // Mic Sensitivity -- a SOFTWARE mapping from measured RMS into
 // AudioFeatures.normalized, not analog microphone gain (the INMP441 is

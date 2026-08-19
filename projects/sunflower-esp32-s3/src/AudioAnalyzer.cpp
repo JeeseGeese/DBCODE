@@ -153,6 +153,33 @@ bool isMicReady() { return micReady; }
 const AudioFeatures &getAudioFeatures() { return features; }
 float getNoiseFloorEstimate() { return noiseFloorEstimate; }
 
+void runMicQuickCheck() {
+  if (!micReady) return;  // I2S itself already failed; nothing to upgrade or downgrade
+  Serial.println(F("[MIC] Quick check: verifying real samples arrive..."));
+  int32_t sampleBuf[256];  // same buffer shape as captureSamples()
+  bool sawNonZero = false;
+  unsigned long start = millis();
+  while (millis() - start < MIC_QUICK_CHECK_MS) {
+    size_t bytesRead = 0;
+    esp_err_t err = i2s_read(I2S_PORT, sampleBuf, sizeof(sampleBuf), &bytesRead, pdMS_TO_TICKS(20));
+    if (err != ESP_OK || bytesRead == 0) continue;
+    int frames = (bytesRead / sizeof(int32_t)) / 2;
+    for (int i = 0; i < frames; i++) {
+      if (sampleBuf[2 * i + MIC_I2S_SLOT_INDEX] != 0) {
+        sawNonZero = true;
+        break;
+      }
+    }
+    if (sawNonZero) break;
+  }
+  if (sawNonZero) {
+    Serial.println(F("[MIC] Quick check: PASS (real samples observed)"));
+  } else {
+    micReady = false;
+    Serial.println(F("[MIC] WARNING: Quick check FAILED -- no non-zero samples observed; check wiring/power"));
+  }
+}
+
 static void captureSamples() {
   // 128 stereo FRAMES per read (256 words = 1024 bytes) -- doubled from the
   // old mono buffer so the number of USABLE mic samples per call (128)

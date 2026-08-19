@@ -5,6 +5,7 @@
 #include "AudioOverlays.h"
 #include "AudioVisualState.h"
 #include "AutoShowcase.h"
+#include "BootSequence.h"
 #include "Config.h"
 #include "Controls.h"
 #include "HardwareState.h"
@@ -164,36 +165,18 @@ void setup() {
 
   initControls();
 
-  initLinkManager();  // PLANNED touchscreen link (not yet wired) -- after Controls/LedEffects,
-                       // since GET_STATUS reads their existing state accessors
+  initLinkManager();  // link is live from here on -- setup() returns almost immediately after this,
+                       // so updateLinkManager() starts servicing UART right away (see BootSequence.h)
 
-  // BEGIN HARDWARE TEST
-  // Temporary bring-up verification -- see include/HardwareTest.h for scope
-  // and removal instructions. Runs once, blocking, before the normal loop()
-  // begins; does not alter any state loop() depends on.
-  runHardwareTestSequence(strip);
-  // END HARDWARE TEST
-
-  // BEGIN MIC RETEST
-  // Dedicated mic-only diagnostic -- see include/MicRetest.h for scope and
-  // removal instructions. Runs once, blocking, after the HardwareTest
-  // sequence above and before the normal loop() begins.
-  runMicRetest();
-  // END MIC RETEST
-
-  // Small one-shot startup verification: confirms the DRV8833 responds in
-  // both directions right after the rest of Sunflower has initialized,
-  // then leaves the motor stopped until commanded by future application
-  // code.
-  motorForwardMs(250);
-  delay(250);
-  motorReverseMs(250);
-  // Open-loop bring-up: no current sense/encoder exists, so this proves the
-  // commands were issued without a firmware-level error, not that the
-  // motor physically moved -- see HardwareState.h.
-  setMotorBringupReady(true);
-  Serial.println(F("[MOTOR] Initialization successful."));
-  Serial.println(F("[MOTOR] Serial commands: 'f' = forward, 'k' = stop (single key, no Enter needed)"));
+  // The deep HardwareTest/MicRetest diagnostics (see include/HardwareTest.h,
+  // include/MicRetest.h) no longer auto-run here -- they're valuable
+  // service/engineering tools, fully preserved, but normal boot no longer
+  // blocks on them. Run them on demand any time after boot via the
+  // 'hardwaretest run' / 'micretest run' serial commands (see
+  // pollSerialDispatcher() below). The short mic-sample-verify + motor
+  // bring-up checks that DO run every normal boot now happen in
+  // BootSequence.cpp, spread across loop() ticks so the link stays
+  // responsive throughout -- see startBootSequence() below.
 
   // MotorBehavior starts in OFF (motor stopped) and is never auto-enabled
   // here -- IDLE_SWAY must be explicitly selected (see
@@ -239,12 +222,15 @@ void setup() {
   lastFrameTime = millis();
   lastFpsReportTime = millis();
 
-  // Timing unchanged by this phase -- still reached only after the
-  // existing ~56-59s of boot diagnostics (HardwareTest/MicRetest) above.
-  // updateLinkManager() doesn't run until loop() starts, so the touchscreen
-  // has no visibility into any of this until setup() returns anyway.
-  setBodyBootComplete(true);
-  Serial.println(F("[SYSTEM] Ready"));
+  // setup() returns here -- everything above is always-fast (no delay()
+  // calls anywhere in this remaining block), so loop() starts within
+  // milliseconds of power-on and updateLinkManager() begins servicing
+  // UART immediately. The two remaining short self-checks (mic sample
+  // verify, motor bring-up) run from loop() via the boot sequencer below,
+  // NOT here, so each one's readiness flag is genuinely observable by the
+  // touchscreen as it flips rather than all arriving in one batch at the
+  // end of a long blocking setup().
+  startBootSequence(millis());
 }
 
 // Forward declaration: BreakawayPhase/breakawayPhase (full MOTOR BREAKAWAY
@@ -1289,7 +1275,14 @@ void loop() {
   updateControls(now);   // buttons -- non-blocking, always runs, even during MotorPriorityMode, so
                           // buttons/emergency-stop stay live (Task 3 requirement); serial is handled
                           // above by pollSerialDispatcher(), not by updateControls() itself anymore
-  updateLinkManager(now); // PLANNED touchscreen link (not yet wired) -- own UART (Serial1), never
+  // Runs BEFORE updateLinkManager() so a stage that completes this tick
+  // (mic check, then motor check on a LATER tick) is picked up by that
+  // SAME tick's change-detection push -- no extra latency. No-op once
+  // complete (isBootSequenceComplete()); each stage still does its own
+  // short bounded blocking work (see BootSequence.h), but control returns
+  // to loop() between stages, so the link stays serviceable throughout.
+  updateBootSequence(now);
+  updateLinkManager(now); // body <-> touchscreen link -- own UART (Serial1), never
                           // touches the primary Serial dispatcher above; non-blocking, always runs
   // Suspended during MotorPriorityMode (boot-equivalent runtime motor
   // test) so mic reads/RMS processing don't compete with the motor for

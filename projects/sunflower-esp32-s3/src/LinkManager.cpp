@@ -5,6 +5,7 @@
                              // sensitivity/level are audio-analysis concepts AudioAnalyzer.cpp already owns,
                              // not LED/motor/brightness output control the way everything else here is.
 #include "Controls.h"
+#include "BenchAudio.h"  // isBenchAudioReceiving() -- debug-print suppression during binary load
 #include "HardwareState.h"  // LEDS_READY/MOTOR_READY/BOOT_COMPLETE -- see that header for exactly what each proves
 #include "LedEffects.h"
 #include "SpeakerTest.h"  // isSpeakerReady() -- reused directly, never duplicated
@@ -73,6 +74,15 @@ bool lastPushedMotorReady = true;
 bool motorReadyEverPushed = false;
 bool lastPushedBootComplete = true;
 bool bootCompleteEverPushed = false;
+
+// Speaker playback state ('STATE SPEAKER ...', see SpeakerTest.h's
+// SpeakerPlaybackState) -- same change-detection push pattern as LED_MODE
+// (a string-valued field, not a plain 0/1 bool), but change-driven like
+// everything else here rather than a fixed poll rate: playback transitions
+// (READY->PLAYING->READY, or ->FAULT) happen rarely enough that per-change
+// pushes are negligible bandwidth, same reasoning as the readiness fields.
+SpeakerPlaybackState lastPushedSpeakerState = SpeakerPlaybackState::FAULT;  // never the real boot value (READY) -- forces an initial push
+bool speakerStateEverPushed = false;
 
 // Mic Level telemetry (see sendMicLevel() below) -- fast-changing, so it's
 // a separate periodic push, NOT the change-detection STATE pattern the
@@ -260,13 +270,39 @@ void sendBootCompleteState() {
   bootCompleteEverPushed = true;
 }
 
+// See SpeakerPlaybackState's own comment in SpeakerTest.h for what each
+// value proves; FAULT is reported over the wire as "ERROR" -- the
+// touchscreen-facing word, not the internal enum name (FAULT was chosen
+// internally only to avoid colliding with an ERROR macro).
+const char *speakerStateName(SpeakerPlaybackState s) {
+  switch (s) {
+    case SpeakerPlaybackState::PLAYING: return "PLAYING";
+    case SpeakerPlaybackState::FAULT: return "ERROR";
+    case SpeakerPlaybackState::READY:
+    default: return "READY";
+  }
+}
+void sendSpeakerPlaybackState() {
+  SpeakerPlaybackState s = getSpeakerPlaybackState();
+  const char *name = speakerStateName(s);
+  Serial1.printf("STATE SPEAKER %s\n", name);
+  Serial.printf("[LINK] STATE SPEAKER %s\n", name);
+  lastPushedSpeakerState = s;
+  speakerStateEverPushed = true;
+}
+
 void handleLine(const char *line) {
   if (strcmp(line, "PING") == 0) {
-    Serial.println(F("[LINK] RX PING"));
+    // Debug echo only -- suppressed while a BenchAudio binary load is in
+    // flight. Sunny's continuous PING/PONG + relayed display chatter was
+    // enough Serial TX backpressure to stall loop() and drop inbound PCM
+    // bytes (observed: two failed 2.88MB loads). Serial1 protocol traffic
+    // below is NEVER suppressed -- the link itself keeps working normally.
+    if (!isBenchAudioReceiving()) Serial.println(F("[LINK] RX PING"));
     Serial1.print(F("PONG\n"));
-    Serial.println(F("[LINK] TX PONG"));
+    if (!isBenchAudioReceiving()) Serial.println(F("[LINK] TX PONG"));
   } else if (strcmp(line, "PONG") == 0) {
-    Serial.println(F("[LINK] RX PONG"));
+    if (!isBenchAudioReceiving()) Serial.println(F("[LINK] RX PONG"));
   } else if (strcmp(line, "GET_STATUS") == 0) {
     Serial.println(F("[LINK] RX GET_STATUS"));
     sendStatus();
@@ -322,6 +358,17 @@ void handleLine(const char *line) {
     Serial.printf("[LINK] RX %s\n", line);
     Serial1.print(F("ERR unrecognized AUDIO_MOTOR argument\n"));
     Serial.println(F("[LINK] TX ERR unrecognized AUDIO_MOTOR argument"));
+  } else if (strcmp(line, "SPEAKER_TEST SAMPLE") == 0) {
+    Serial.println(F("[LINK] RX SPEAKER_TEST SAMPLE"));
+    if (!startSpeakerSample()) {
+      Serial1.print(F("ERR SPEAKER_TEST NOT_READY\n"));
+      Serial.println(F("[LINK] TX ERR SPEAKER_TEST NOT_READY"));
+    }
+    // success: STATE SPEAKER push handled below, same single-path pattern as everything else
+  } else if (strncmp(line, "SPEAKER_TEST", 12) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    Serial1.print(F("ERR unrecognized SPEAKER_TEST argument\n"));
+    Serial.println(F("[LINK] TX ERR unrecognized SPEAKER_TEST argument"));
   } else if (strncmp(line, "MIC_SENSITIVITY ", 16) == 0) {
     // "MIC_SENSITIVITY " is exactly 16 chars (verified: python3 -c
     // "print(len(...))" -- this exact off-by-one class of bug already bit
@@ -336,7 +383,9 @@ void handleLine(const char *line) {
       Serial.println(F("[LINK] TX ERR MIC_SENSITIVITY INVALID"));
     }
   } else if (line[0] != '\0') {
-    Serial.printf("[LINK] RX (unrecognized) %s\n", line);
+    // This one relays ALL display-side chatter into the Body console and is
+    // by far the highest-volume debug print -- the main suppression target.
+    if (!isBenchAudioReceiving()) Serial.printf("[LINK] RX (unrecognized) %s\n", line);
   }
   // Note: BODY_LIGHTS ON/OFF does NOT reply here -- updateLinkManager()'s
   // change-detection (below) notices the resulting isMuted() flip on the
@@ -398,6 +447,11 @@ void updateLinkManager(unsigned long nowMs) {
   if (!speakerReadyEverPushed || isSpeakerReady() != lastPushedSpeakerReady) sendSpeakerReadyState();
   if (!motorReadyEverPushed || isMotorBringupReady() != lastPushedMotorReady) sendMotorReadyState();
   if (!bootCompleteEverPushed || isBodyBootComplete() != lastPushedBootComplete) sendBootCompleteState();
+  // Speaker playback state: a touchscreen SPEAKER_TEST SAMPLE request, or
+  // (once record/playback exists) any other playback trigger -- whichever
+  // changed getSpeakerPlaybackState(), this is the one path that notices
+  // and pushes STATE SPEAKER, same principle as every field above.
+  if (!speakerStateEverPushed || getSpeakerPlaybackState() != lastPushedSpeakerState) sendSpeakerPlaybackState();
 
   // Mic Level telemetry -- deliberately NOT change-detection (see
   // sendMicLevel()'s comment): rate-capped AND change-thresholded so

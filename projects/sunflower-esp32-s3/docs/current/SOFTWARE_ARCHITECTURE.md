@@ -33,10 +33,32 @@ Motor:
   ExpressiveMotion.cpp/.h     idle/audio-reactive gentle movement
   BehaviorEngine.cpp/.h       personality-state coordinator (above ExpressiveMotion)
 
-Bring-up/diagnostic (temporary, self-labeled, see their own header comments for removal instructions):
-  HardwareTest.cpp/.h  boot-time LED+mic verification sequence
-  MicRetest.cpp/.h     dedicated from-scratch INMP441 diagnostic
+Boot / readiness:
+  BootSequence.cpp/.h  non-blocking normal-boot self-check sequencer -- runs from loop(), NOT
+                       setup(), advancing one stage per tick (mic quick check, then motor
+                       bring-up) so each readiness flag becomes observable as it flips
+  HardwareState.cpp/.h canonical LEDS_READY / MOTOR_READY / BOOT_COMPLETE flags (mic and speaker
+                       readiness are reused from AudioAnalyzer.h / SpeakerTest.h, never duplicated)
+
+Touchscreen link:
+  LinkManager.cpp/.h   body <-> display UART link on Serial1 (GPIO12 RX / GPIO13 TX, 115200).
+                       Parses inbound commands into the SAME canonical setters the physical
+                       buttons use, and pushes one unsolicited "STATE ..." line per real change
+                       from ANY source. Protocol record lives in the display project's
+                       docs/DISPLAY_BODY_LINK.md -- do not duplicate it here.
+
+Service diagnostics (deep, on-demand ONLY -- deliberately NOT auto-run at boot as of 2026-08-18;
+invoke via 'hardwaretest run' / 'micretest run'):
+  HardwareTest.cpp/.h  LED+mic verification sequence (~25s)
+  MicRetest.cpp/.h     dedicated from-scratch INMP441 diagnostic (~30s)
 ```
+
+**Boot architecture note:** normal boot was restructured (`e653115`) from
+~56-59s — almost entirely the two service diagnostics above — to well under
+2 seconds. `setup()` now does only always-fast essential init and returns, so
+`updateLinkManager()` starts servicing the touchscreen UART immediately
+instead of the link being completely dark for a minute. Any source comment
+still citing "~56-59s of boot diagnostics" predates this change.
 
 ## Single-owner resource convention
 
@@ -53,6 +75,8 @@ public API — never directly.
 | The single `Adafruit_NeoPixel strip` / `strip.show()` | `main.cpp` |
 | LED mute save/restore around motor engagement | `MotorPowerGuard.cpp` |
 | Audio feature extraction | `AudioAnalyzer.cpp` |
+| `Serial1` (touchscreen link) | `LinkManager.cpp` |
+| Canonical user-facing state (mute/effect/brightness/audio mode) | `Controls.cpp` |
 
 **Never create a second owner of any resource in this table.**
 

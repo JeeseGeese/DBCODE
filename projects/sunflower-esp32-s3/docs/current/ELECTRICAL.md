@@ -49,7 +49,7 @@ way).
 | LRC | GPIO7 (shared with INMP441) |
 | DIN | GPIO16 |
 | SD (shutdown/enable) | **currently tested**: tied to 3.3V (amplifier enabled) |
-| GAIN | **currently tested**: tied to GND (a specific hardware-gain configuration, being evaluated for loudness — see `SPEAKER.md`) |
+| GAIN | **APPROVED**: tied to GND = **12dB** (physically validated 2026-08-21; datasheet Table 8 — see `SPEAKER.md`, `ENGINEERING_LESSONS.md`) |
 | Speaker output | connects only between SPK+ and SPK− — **never** to ground (MAX98357A output is bridge-tied/BTL) |
 
 Current speaker: 40mm diameter, 4Ω, 3W full-range. Physically observed
@@ -59,9 +59,10 @@ tried during initial bring-up (see `SPEAKER.md`).
 `SD` is a **manually moved** logic pin, not GPIO-driven by firmware —
 moving it is part of the documented startup safety sequence (confirm
 `[SPEAKER] Digital silence active` on serial before moving `SD` to
-3.3V). `GAIN` is currently strapped to GND as a deliberate test
-configuration to evaluate a higher fixed-gain setting; it is not
-GPIO-controlled and has no firmware-visible state.
+3.3V). `GAIN` is strapped to GND = **12dB**, now physically approved (not merely
+under evaluation). Per the MAX98357A datasheet's gain table: 100k-to-GND=15dB,
+GND=12dB, unconnected=9dB, VDD=6dB, 100k-to-VDD=3dB. It is not GPIO-controlled
+and has no firmware-visible state.
 
 ## Power decoupling (as physically installed)
 

@@ -5,6 +5,7 @@
 #include "AudioOverlays.h"
 #include "AudioVisualState.h"
 #include "AutoShowcase.h"
+#include "BenchAudio.h"
 #include "BootSequence.h"
 #include "Config.h"
 #include "Controls.h"
@@ -89,7 +90,18 @@ void setup() {
   // Does not touch any LED/mic/button pin or timing.
   initMotor();
 
+  // MUST precede Serial.begin(): HardwareSerial::setRxBufferSize() is a
+  // silent no-op once the port is running, and it returns the size actually
+  // in force. The stock 256-byte software RX ring holds only ~22ms of data
+  // at 115200 -- less than the 20ms AudioAnalyzer's i2s_read() may block for
+  // on its own -- which is why binary loads lost bytes before Serial.read()
+  // ever saw them. BenchAudio derives its chunk bound from the REAL figure
+  // returned here (see benchAudioMaxChunkBytes()), so a ring that failed to
+  // grow degrades the loader to smaller chunks instead of silently corrupting
+  // a transfer. Costs 2KB of DRAM and changes nothing about console parsing.
+  size_t serialRxRing = Serial.setRxBufferSize(BENCH_SERIAL_RX_RING_BYTES);
   Serial.begin(115200);
+  noteBenchAudioSerialRing((uint32_t)serialRxRing);
   uint32_t waitStart = millis();
   while (!Serial && (millis() - waitStart) < 3000) delay(10);
   delay(300); // brief startup delay so a host-side terminal can attach
@@ -1116,10 +1128,37 @@ uint32_t g_interceptorKSeen = 0;
 uint32_t g_maxShowUs = 0;
 uint32_t g_maxLoopUs = 0;
 
+
+
 static void pollSerialDispatcher() {
   while (Serial.available() > 0) {
     int c = Serial.read();  // the single Serial.read() call site in the entire program
     g_interceptorTotalBytesSeen++;
+
+    // BenchAudio framed binary transfer (BenchAudio.h, 'speaker wav load')
+    // -- checked FIRST, before any reserved-character interception below or
+    // Controls.cpp's line buffering. Raw PCM bytes cannot safely reach
+    // either: a data byte equal to 'k' would trigger emergency-stop
+    // mid-transfer, and one equal to '\n' would corrupt line framing. This
+    // diverts the byte's DESTINATION only -- still the one Serial.read()
+    // call site above, so the single-owner invariant this dispatcher exists
+    // to protect is unchanged.
+    //
+    // DO NOT narrow this to "only while a chunk is actively arriving".
+    // isBenchAudioReceiving() is deliberately true across BenchAudio's whole
+    // ownership window -- including BETWEEN chunks and, critically, for the
+    // entire post-abort DRAIN. That breadth is what makes the safety
+    // invariant structural: there is no instant at which a stray binary byte
+    // can fall through to the command parser. When an aborted transfer
+    // previously did hand residual PCM to the parser, it fired EMERGENCY
+    // STOP from music data (0x6B) and launched LED MAP / MOTOR PRIORITY
+    // TEST, producing 7,375 [CMD] lines in one run. Physically re-tested
+    // 2026-08-21 by cutting a chunk short and then blasting 6,000 more bytes
+    // of PCM containing 16x 'k', 35x '6' and 31x '2': zero were interpreted.
+    if (isBenchAudioReceiving()) {
+      feedBenchAudioByte((uint8_t)c);
+      continue;
+    }
 
     // REVISED (see docs/DRV8833_MOTOR_BRINGUP.md, "command-5 emergency-stop
     // investigation" for the original single-owner-Serial fix, still fully
@@ -1314,6 +1353,7 @@ void loop() {
   // either way: tx_desc_auto_clear keeps transmitting silence on the
   // shared I2S bus even while this call is skipped.
   if (!isAudioProcessingSuspended()) {
+    updateBenchAudio(now);  // aborts a stalled binary load; no-op otherwise
     updateSpeakerTest(now);
   }
 

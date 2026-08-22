@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 // MAX98357A speaker-output diagnostic suite. Writes to the SAME shared
@@ -313,6 +314,48 @@ bool startSpeakerSpeechTest();
 // needs per-note amplitude, not just per-note frequency/duration.
 bool startSpeakerMusicTest();
 
+// 'speaker sample': plays a REAL recorded PCM clip (embedded in flash --
+// see include/TestClipAudio.h, generated for the Phase 2 WAV/PCM playback
+// proof-of-concept) instead of any procedurally-synthesized content -- the
+// first non-synthetic audio this file has ever played. Reuses the exact
+// same scheduler/write path as every test above (see SpeakerTest.cpp's
+// top-of-file comment: adding a sample-based source only meant one new
+// TestKind + one new sampleForIndex() case, nothing else changed) and the
+// current normal speaker volume, same as speechtest/musictest/lowmidhigh.
+bool startSpeakerSample();
+
+// Generic entry point 'speaker sample' itself is built on (see
+// SpeakerTest.cpp) -- plays ANY caller-supplied 16kHz/16-bit-signed-mono PCM
+// buffer through the exact same PCM_CLIP scheduler, no new engine. This is
+// what lets MicRecorder.cpp's 'playrecording' reuse this file's proven
+// playback path for a PSRAM-captured buffer instead of the embedded flash
+// clip, without a second implementation. `label` is used only for the
+// "[SPEAKER] Playing <label>" print. Refuses (same as every test here) if
+// the speaker never initialized, or if data/count is empty.
+bool startSpeakerPlayBuffer(const int16_t *data, size_t count, const char *label);
+
+// TEMPORARY looping support for PCM_CLIP playback (bench audio, see
+// BenchAudio.h) -- when enabled, feedSpeakerChunk() wraps back to sample 0
+// instead of transitioning to SILENCE on reaching the end, exactly the way
+// the existing 'music1'-'music4' SONG engine already loops (a different
+// internal mechanism, same user-facing idea). startSpeakerPlayBuffer()
+// always resets this to false at entry -- every normal caller ('speaker
+// sample', 'playrecording') gets a clean non-looping default; only
+// BenchAudio.cpp re-enables it explicitly, right after starting playback,
+// when the caller asked for 'speaker wav loop'. 'speaker stop' (the
+// existing stop path) ends a loop exactly like any other test.
+void setSpeakerPcmLoop(bool enabled);
+
+// TEMPORARY 'speaker txchunk [frames]' -- TX-starvation A/B. Sets how many
+// frames each feedSpeakerChunk() call generates/writes; 64 is the historical
+// value (4.0ms of audio per loop() iteration), 256 matches the known-good
+// standalone bench (16ms). Runtime-selectable so the fix can be judged by ear
+// without reflashing. Purely a TX-side buffering change: it does not touch
+// the I2S driver config, slot width, packing, or the mic RX path.
+bool setSpeakerTxChunkFrames(int frames);
+void printSpeakerTxChunkStatus();
+
+
 // --- V1.1 noise-isolation mode -- 'speaker isolate on'/'off'/'status'. See
 // the SPEAKER_ISOLATE_* comment in Config.h for the full rationale and its
 // "best-effort, not a hard interlock" caveat. Diagnostic-only; never
@@ -333,6 +376,17 @@ void printSpeakerIsolateStatus();
 bool isSpeakerIsolateActive();
 
 bool isSpeakerReady();
+
+// Canonical playback state for link-protocol reporting ('STATE SPEAKER
+// ...', see LinkManager.cpp) -- READY when idle (phase==SILENCE and no
+// unresolved fault), PLAYING while any test/sample is actively generating
+// audio, FAULT (reported over the wire as "ERROR") once an I2S write
+// fault has occurred during the current/most recent playback and hasn't
+// yet been superseded by a new start. Body-authoritative: this is the
+// SAME phase/fault tracking every test in this file already uses, not a
+// second parallel state machine.
+enum class SpeakerPlaybackState : uint8_t { READY, PLAYING, FAULT };
+SpeakerPlaybackState getSpeakerPlaybackState();
 
 // For the '?' status command.
 void printSpeakerTestStatus();

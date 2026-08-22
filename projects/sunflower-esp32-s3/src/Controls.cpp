@@ -12,7 +12,9 @@
 // BEGIN HARDWARE TEST / MIC RETEST service commands (see main.cpp's
 // setup() comment -- these no longer auto-run at boot; 'hardwaretest run'
 // and 'micretest run' below invoke them on demand instead).
+#include "BenchAudio.h"
 #include "HardwareTest.h"
+#include "MicRecorder.h"
 #include "MicRetest.h"
 #include <Adafruit_NeoPixel.h>
 // END HARDWARE TEST / MIC RETEST service commands
@@ -519,6 +521,8 @@ static void printHelp() {
   Serial.println(F("  micdiag on|off = throttled Mic Sensitivity calibration trace (rms/floorAdj/sens/norm, ~8Hz)"));
   Serial.println(F("  hardwaretest run = deep LED/mic hardware test (~25s, blocking) -- service tool, no longer auto-run at boot"));
   Serial.println(F("  micretest run    = deep 5-phase mic retest (~30s, blocking) -- service tool, no longer auto-run at boot"));
+  Serial.println(F("  recordtest       = TEMPORARY: record ~5s raw mic PCM into PSRAM (blocking)"));
+  Serial.println(F("  playrecording [gain] = TEMPORARY: play the last 'recordtest' capture, scaled by gain (default 1.0x)"));
   Serial.println(F("  motion [next|off|idle|audio|status|demo] = expressive motion (dev branch, see README)"));
   Serial.println(F("  behavior/beh [next|manual|idle|curious|listening|pondering|excited|sleeping|status|demo]"));
   Serial.println(F("           = personality-state coordinator (dev branch, see README)"));
@@ -833,6 +837,8 @@ static void dispatchSpeakerCommand(const char *args) {
     startSpeakerSpeechTest();
   } else if (strcasecmp(args, "musictest") == 0) {
     startSpeakerMusicTest();
+  } else if (strcasecmp(args, "sample") == 0) {
+    startSpeakerSample();
   } else if (strncasecmp(args, "isolate", 7) == 0 && (args[7] == '\0' || args[7] == ' ')) {
     const char *isoArgs = args + 7;
     while (*isoArgs == ' ') isoArgs++;
@@ -869,12 +875,49 @@ static void dispatchSpeakerCommand(const char *args) {
     stopSpeakerVolTest();
   } else if (strcasecmp(args, "volstatus") == 0) {
     printSpeakerVolStatus();
+  } else if (strncasecmp(args, "txchunk", 7) == 0 && (args[7] == '\0' || args[7] == ' ')) {
+    const char *arg = args + 7;
+    while (*arg == ' ') arg++;
+    if (*arg == '\0') {
+      printSpeakerTxChunkStatus();
+    } else {
+      char *endPtr = nullptr;
+      long frames = strtol(arg, &endPtr, 10);
+      if (endPtr != arg && *endPtr == '\0') setSpeakerTxChunkFrames((int)frames);
+      else Serial.printf("[CMD] Unknown 'speaker txchunk' argument '%s' -- try: (none)|<frames>\n", arg);
+    }
+  } else if (strncasecmp(args, "wav", 3) == 0 && (args[3] == '\0' || args[3] == ' ')) {
+    const char *arg = args + 3;
+    while (*arg == ' ') arg++;
+    if (strncasecmp(arg, "load", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
+      const char *countArg = arg + 4;
+      while (*countArg == ' ') countArg++;
+      char *endPtr = nullptr;
+      long byteCount = strtol(countArg, &endPtr, 10);
+      if (endPtr != countArg && *endPtr == '\0' && byteCount > 0) startBenchAudioLoad((uint32_t)byteCount);
+      else Serial.printf("[CMD] Unknown 'speaker wav load' argument '%s' -- try: <byteCount>\n", countArg);
+    } else if (strcasecmp(arg, "play") == 0) {
+      startBenchAudioPlay(false);
+    } else if (strcasecmp(arg, "loop") == 0) {
+      startBenchAudioPlay(true);
+    } else if (strcasecmp(arg, "stop") == 0) {
+      stopSpeakerBringupTone();  // same underlying "stop whatever's playing" as 'speaker stop' -- thin alias, not a second implementation
+    } else if (strcasecmp(arg, "abort") == 0) {
+      // Operator escape hatch. Routes through the same DRAIN path as every
+      // other failure, so residual PCM still cannot reach the command parser
+      // -- see BenchAudio.h's safety invariant.
+      abortBenchAudioLoad("operator-abort");
+    } else if (strcasecmp(arg, "status") == 0 || *arg == '\0') {
+      printBenchAudioStatus();
+    } else {
+      Serial.printf("[CMD] Unknown 'speaker wav' subcommand '%s' -- try: load <bytes>|play|loop|abort|status\n", arg);
+    }
   } else {
     Serial.printf(
         "[CMD] Unknown 'speaker' subcommand '%s' -- try: "
         "tone|stop|t|1|2|3|volume|v|+|-|h|fmt1|fmt2|fmt3|fmtstatus|sweep|melody|chord|lowmidhigh|"
-        "speechtest|musictest|noise|silencecheck|carriercheck|isolate|"
-        "voltest|volquick|volstop|volstatus\n",
+        "speechtest|musictest|sample|noise|silencecheck|carriercheck|isolate|"
+        "voltest|volquick|volstop|volstatus|wav|txchunk\n",
         args);
   }
 }
@@ -1133,6 +1176,25 @@ static void dispatchCommand(const char *cmd) {
     while (*arg == ' ') arg++;
     if (strcasecmp(arg, "run") == 0) runMicRetest();
     else Serial.printf("[CMD] Unknown 'micretest' subcommand '%s' -- try: run\n", arg);
+  }
+  // TEMPORARY mic record->playback diagnostic (MicRecorder.h) -- proves real
+  // human speech capture/reproduction before any DIAG UI or Raspberry Pi
+  // work. Bare commands, no subcommands, same "explicit only, never
+  // automatic" discipline as hardwaretest/micretest above.
+  else if (strcasecmp(cmd, "recordtest") == 0) {
+    startMicRecordTest();
+  }
+  else if (strncasecmp(cmd, "playrecording", 13) == 0 && (cmd[13] == '\0' || cmd[13] == ' ')) {
+    const char *arg = cmd + 13;
+    while (*arg == ' ') arg++;
+    if (*arg == '\0') {
+      startMicRecordPlayback(1.0f);
+    } else {
+      char *endPtr = nullptr;
+      float parsed = strtof(arg, &endPtr);
+      if (endPtr != arg && *endPtr == '\0' && parsed > 0.0f) startMicRecordPlayback(parsed);
+      else Serial.printf("[CMD] Unknown 'playrecording' gain '%s' -- try: (none)|<positive number>\n", arg);
+    }
   }
   else if (strncasecmp(cmd, "motion", 6) == 0 && (cmd[6] == '\0' || cmd[6] == ' ')) dispatchMotionCommand(cmd + 6);
   else if (strncasecmp(cmd, "behavior", 8) == 0 && (cmd[8] == '\0' || cmd[8] == ' ')) dispatchBehaviorCommand(cmd + 8);

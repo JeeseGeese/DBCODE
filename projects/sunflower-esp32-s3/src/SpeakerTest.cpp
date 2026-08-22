@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <driver/i2s.h>
 #include <math.h>
+#include <string.h>
 #include <soc/gpio_sig_map.h>
 #include <soc/gpio_struct.h>
 
@@ -10,6 +11,7 @@
 #include "Controls.h"
 #include "MotorDriver.h"
 #include "SharedI2S.h"
+#include "TestClipAudio.h"
 
 // ----------------------------------------------------------------------------
 // ARCHITECTURE (see include/SharedI2S.h for the full verified-from-headers
@@ -65,7 +67,10 @@ enum class SpeakerPhase { SILENCE, TONE_PLAYING };
 // per-note AMPLITUDE as well as frequency/duration ("changing dynamics"),
 // so it gets its own small table/engine (dynamicNoteSequenceSample())
 // rather than overloading BenchNote's fixed-amplitude shape.
-enum class TestKind { SINE, SQUARE, SWEEP, MELODY, BEEP, NOISE, SONG, FMT_DIAG, BENCH_NOTES, MUSICTEST_NOTES };
+// PCM_CLIP ('speaker sample') plays TestClipAudio.h's embedded real
+// recorded PCM instead of a synthesized waveform -- see pcmClipSample()
+// below, the one new generator this required.
+enum class TestKind { SINE, SQUARE, SWEEP, MELODY, BEEP, NOISE, SONG, FMT_DIAG, BENCH_NOTES, MUSICTEST_NOTES, PCM_CLIP };
 
 // Stage S3 buzz/distortion diagnostic ('speaker fmt1'/'fmt2'/'fmt3') -- which
 // bit depth/justification to pack the sine sample as within each 32-bit I2S
@@ -92,6 +97,7 @@ SpeakerFmtDiagFormat currentFmtDiagFormat = SpeakerFmtDiagFormat::FMT1_16IN32;
 // report what was last heard, even after a different test has since played.
 SpeakerFmtDiagFormat lastStartedFmtDiagFormat = SpeakerFmtDiagFormat::FMT1_16IN32;
 bool fmtDiagEverStarted = false;
+
 
 // Absolute index of the next NOT-YET-WRITTEN sample within the current
 // test. Only ever advanced by the number of complete frames i2s_write()
@@ -145,6 +151,14 @@ bool writeErrorRepeatedWarningPrinted = false;
 // stricter safety requirement -- not just the escalated "repeated failures"
 // threshold every other test here tolerates via the cumulative counters.
 bool lastWriteHadFault = false;
+
+// Latched (not per-call like lastWriteHadFault above) for the CURRENT/most
+// recent playback attempt -- reset false at the start of every
+// startTest()/startSongPlayback(), set true the moment any write during
+// that run faults, and read by getSpeakerPlaybackState() so a touchscreen
+// polling STATE SPEAKER sees FAULT for the whole attempt, not just the one
+// bad chunk. See SpeakerPlaybackState's own comment in SpeakerTest.h.
+bool playbackFaultLatched = false;
 
 // --- V1.1 normal-use volume ('speaker t'/'1'/'2'/'3'/'volume'/'v'/'+'/'-') --
 // see SPEAKER_VOLUME_* in Config.h. Persists across presets/tests (not
@@ -395,6 +409,41 @@ bool noiseSample(uint32_t sampleIndex, int16_t *outSample) {
   // listener's perspective.
   long r = random(-32767, 32768);
   *outSample = (int16_t)(env * currentAmplitudeFraction * (float)r);
+  return true;
+}
+
+// 'speaker sample' / 'playrecording' -- plays WHATEVER PCM buffer is
+// currently armed via startSpeakerPlayBuffer() below (TestClipAudio.h's
+// embedded flash clip, or MicRecorder.cpp's PSRAM-captured recording --
+// this generator doesn't know or care which). Indexes directly into
+// currentPcmClipData (bounds-checked against currentPcmClipCount, not a
+// duration/ms comparison like the synthesized generators above, since the
+// source of truth here is a fixed sample count, not a chosen duration).
+// Every caller's PCM is 16kHz == I2S_SAMPLE_RATE by construction (the
+// embedded clip was generated offline at 16kHz; MicRecorder.cpp captures
+// directly at the shared bus's native 16kHz) -- so no resampling happens
+// here or anywhere in this playback path. Applies the SAME segmentEnvelope()
+// fade-in/out every other generator uses (independent of whatever fades
+// already exist inside the source itself) purely for pop-avoidance at the
+// very first/last sample, and scales by currentAmplitudeFraction exactly
+// like every "normal volume" test (speechtest/musictest/lowmidhigh).
+// How many frames each feedSpeakerChunk() call generates/writes. Runtime,
+// not constexpr, purely so the TX-starvation fix can be A/B'd live against
+// the historical value without a reflash -- see SPEAKER_CHUNK_FRAMES_MAX's
+// comment in Config.h. Clamped to [1, SPEAKER_CHUNK_FRAMES_MAX] by
+// setSpeakerTxChunkFrames(); the stack buffer is always sized for MAX.
+int speakerChunkFrames = SPEAKER_CHUNK_FRAMES;
+
+const int16_t *currentPcmClipData = nullptr;
+size_t currentPcmClipCount = 0;
+// See setSpeakerPcmLoop()'s own comment in SpeakerTest.h.
+bool pcmLoopEnabled = false;
+bool pcmClipSample(uint32_t sampleIndex, int16_t *outSample) {
+  if (!currentPcmClipData || sampleIndex >= currentPcmClipCount) return false;
+  float tMs = (float)sampleIndex * 1000.0f / (float)I2S_SAMPLE_RATE;
+  float totalMs = (float)currentPcmClipCount * 1000.0f / (float)I2S_SAMPLE_RATE;
+  float env = segmentEnvelope(tMs, totalMs, (float)currentRampMs);
+  *outSample = (int16_t)(env * currentAmplitudeFraction * (float)currentPcmClipData[sampleIndex]);
   return true;
 }
 
@@ -903,6 +952,7 @@ bool sampleForIndex(uint32_t sampleIndex, int16_t *outSample) {
     case TestKind::SONG: return songSample(sampleIndex, outSample);
     case TestKind::BENCH_NOTES: return boundedNoteSequenceSample(sampleIndex, outSample);
     case TestKind::MUSICTEST_NOTES: return dynamicNoteSequenceSample(sampleIndex, outSample);
+    case TestKind::PCM_CLIP: return pcmClipSample(sampleIndex, outSample);
     // FMT_DIAG never reaches here -- generateChunk() special-cases it to
     // fmtDiagSample() before calling sampleForIndex() at all (see that
     // function's own comment). This case exists only to keep the switch
@@ -945,6 +995,7 @@ void startTest(TestKind kind, float freqHz, uint32_t durationMs, uint32_t rampMs
   phase = SpeakerPhase::TONE_PLAYING;
   diagCallsRemaining = SPEAKER_DIAG_CALL_COUNT;
   diagSamplesPrintedThisRun = false;
+  playbackFaultLatched = false;
 
   Serial.printf("[SPEAKER] Playing %s\n", label);
   Serial.printf("[SPEAKER DIAG] i2s_write wait: %lu ticks (~%lums)\n", (unsigned long)SPEAKER_WRITE_TICKS_TO_WAIT,
@@ -970,6 +1021,7 @@ void startSongPlayback(const Song &song) {
   phase = SpeakerPhase::TONE_PLAYING;
   diagCallsRemaining = SPEAKER_DIAG_CALL_COUNT;
   diagSamplesPrintedThisRun = false;
+  playbackFaultLatched = false;
   lastPrintedMusicLoop = 1;
 
   Serial.printf("[SPEAKER] Playing: %s\n", song.name);
@@ -999,7 +1051,7 @@ int generateChunk(uint32_t startIndex, int32_t *buf, bool *hitEnd, bool traceFir
   // shifting. See fmtDiagSample() for the per-format packing and its own
   // header comment for why this exists.
   if (currentTestKind == TestKind::FMT_DIAG) {
-    for (int i = 0; i < SPEAKER_CHUNK_FRAMES; i++) {
+    for (int i = 0; i < speakerChunkFrames; i++) {
       int32_t l = 0, r = 0;
       if (!fmtDiagSample(startIndex + (uint32_t)i, &l, &r)) {
         *hitEnd = true;
@@ -1013,7 +1065,7 @@ int generateChunk(uint32_t startIndex, int32_t *buf, bool *hitEnd, bool traceFir
     return framesGenerated;
   }
 
-  for (int i = 0; i < SPEAKER_CHUNK_FRAMES; i++) {
+  for (int i = 0; i < speakerChunkFrames; i++) {
     int16_t raw = 0;
     if (!sampleForIndex(startIndex + (uint32_t)i, &raw)) {
       *hitEnd = true;
@@ -1047,7 +1099,7 @@ void feedSpeakerChunk() {
   bool tracing = diagCallsRemaining > 0;
   bool playingTone = (phase == SpeakerPhase::TONE_PLAYING);
 
-  int32_t buf[SPEAKER_CHUNK_FRAMES * 2];
+  int32_t buf[SPEAKER_CHUNK_FRAMES_MAX * 2];  // sized for MAX; only speakerChunkFrames are used per call
   int16_t first10[10] = {0};
   int framesGenerated;
   bool hitEnd = false;
@@ -1055,8 +1107,8 @@ void feedSpeakerChunk() {
   if (playingTone) {
     framesGenerated = generateChunk(toneSampleIndex, buf, &hitEnd, tracing && !diagSamplesPrintedThisRun, first10);
   } else {
-    framesGenerated = SPEAKER_CHUNK_FRAMES;
-    for (int i = 0; i < SPEAKER_CHUNK_FRAMES; i++) {
+    framesGenerated = speakerChunkFrames;
+    for (int i = 0; i < speakerChunkFrames; i++) {
       buf[2 * i] = 0;
       buf[2 * i + 1] = 0;
     }
@@ -1088,6 +1140,7 @@ void feedSpeakerChunk() {
     cumulativeWriteErrors++;
     outcome = "ERROR";
     lastWriteHadFault = true;
+    playbackFaultLatched = true;
     // Edge-triggered: print the first failure of a streak immediately, then
     // stay quiet until either recovery or the repeated-failure threshold --
     // see writeErrorStreakActive's own comment above.
@@ -1106,10 +1159,12 @@ void feedSpeakerChunk() {
     cumulativeZeroWrites++;
     outcome = "ZERO";
     lastWriteHadFault = true;
+    playbackFaultLatched = true;
   } else if (written < requested) {
     cumulativePartialWrites++;
     outcome = "PARTIAL";
     lastWriteHadFault = true;
+    playbackFaultLatched = true;
   } else {
     cumulativeSuccessWrites++;
     outcome = "SUCCESS";
@@ -1133,9 +1188,19 @@ void feedSpeakerChunk() {
     // remainder is regenerated (not skipped) on the next call.
     toneSampleIndex += (uint32_t)framesWritten;
     if (hitEnd && framesWritten == (size_t)framesGenerated) {
-      phase = SpeakerPhase::SILENCE;
-      Serial.println(F("[SPEAKER] Done"));
-      Serial.println(F("[SPEAKER] Silence"));
+      // TEMPORARY bench-audio looping (see setSpeakerPcmLoop()'s comment in
+      // SpeakerTest.h) -- wrap back to the start instead of going silent,
+      // same "the DMA already accepted everything, so it's genuinely safe
+      // to restart now" guarantee hitEnd already provides for the normal
+      // stop path just below.
+      if (currentTestKind == TestKind::PCM_CLIP && pcmLoopEnabled) {
+        toneSampleIndex = 0;
+        Serial.println(F("[SPEAKER] Loop"));
+      } else {
+        phase = SpeakerPhase::SILENCE;
+        Serial.println(F("[SPEAKER] Done"));
+        Serial.println(F("[SPEAKER] Silence"));
+      }
     }
     // Songs never hitEnd (songSample() always returns true, wrapping via
     // fmodf) -- instead, detect and announce each completed loop here,
@@ -1707,6 +1772,7 @@ void printSpeakerBenchHelp() {
   Serial.println(F("[SPEAKER]   speaker lowmidhigh = 150/440/1500 Hz in sequence, at current volume"));
   Serial.println(F("[SPEAKER]   speaker speechtest = original synthetic speech-like diagnostic, ~10s"));
   Serial.println(F("[SPEAKER]   speaker musictest  = original short musical diagnostic, ~11s"));
+  Serial.println(F("[SPEAKER]   speaker sample     = play real recorded PCM test clip (Phase 2), at current volume"));
   Serial.println(F("[SPEAKER]   speaker noise  = white noise, 2s, capped at 10% regardless of volume"));
   Serial.println(F("[SPEAKER]   speaker silencecheck = continuous digital zero until 'speaker stop'"));
   Serial.println(F("[SPEAKER]   speaker carriercheck = same, plus I2S clock/pin diagnostics"));
@@ -1940,6 +2006,29 @@ bool startSpeakerMusicTest() {
   return true;
 }
 
+bool startSpeakerSample() { return startSpeakerPlayBuffer(TEST_CLIP_PCM, TEST_CLIP_SAMPLE_COUNT, "real audio sample"); }
+
+bool startSpeakerPlayBuffer(const int16_t *data, size_t count, const char *label) {
+  if (!speakerReady) {
+    Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
+    return false;
+  }
+  if (!data || count == 0) {
+    Serial.println(F("[SPEAKER] Refused -- empty PCM buffer"));
+    return false;
+  }
+  pcmLoopEnabled = false;  // clean default for every normal caller; BenchAudio.cpp re-enables explicitly after this returns
+  currentPcmClipData = data;
+  currentPcmClipCount = count;
+  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  uint32_t durationMs = (uint32_t)((uint64_t)count * 1000ULL / I2S_SAMPLE_RATE);
+  Serial.printf("[SPEAKER] Playing %s (%lu.%02lus PCM) | amplitude=%.0f%%\n", label,
+                (unsigned long)(durationMs / 1000), (unsigned long)(durationMs % 1000 / 10),
+                (double)(amplitudeFraction * 100.0f));
+  startTest(TestKind::PCM_CLIP, 0.0f, durationMs, SPEAKER_SAMPLE_RAMP_MS, amplitudeFraction, label);
+  return true;
+}
+
 bool startSpeakerMusic1() {
   if (!speakerReady) {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
@@ -2002,7 +2091,6 @@ bool stopSpeakerMusic() {
 // the SAME public APIs every other behavior layer/diagnostic already uses,
 // not a new owner of either resource (see AGENTS.md's single-owner table).
 // ----------------------------------------------------------------------------
-
 namespace {
 bool speakerIsolateActive = false;
 bool speakerIsolatePriorMuteState = false;
@@ -2040,6 +2128,30 @@ void printSpeakerIsolateStatus() {
 bool isSpeakerIsolateActive() { return speakerIsolateActive; }
 
 bool isSpeakerReady() { return speakerReady; }
+
+SpeakerPlaybackState getSpeakerPlaybackState() {
+  if (phase == SpeakerPhase::TONE_PLAYING) return SpeakerPlaybackState::PLAYING;
+  if (playbackFaultLatched) return SpeakerPlaybackState::FAULT;
+  return SpeakerPlaybackState::READY;
+}
+
+void setSpeakerPcmLoop(bool enabled) { pcmLoopEnabled = enabled; }
+
+bool setSpeakerTxChunkFrames(int frames) {
+  if (frames < 1 || frames > SPEAKER_CHUNK_FRAMES_MAX) {
+    Serial.printf("[SPEAKER TX] Refused -- %d out of range (1..%d)\n", frames, SPEAKER_CHUNK_FRAMES_MAX);
+    return false;
+  }
+  speakerChunkFrames = frames;
+  Serial.printf("[SPEAKER TX] chunk=%d frames = %.2fms of audio per feedSpeakerChunk() call\n", frames,
+                (double)frames * 1000.0 / (double)I2S_SAMPLE_RATE);
+  return true;
+}
+
+void printSpeakerTxChunkStatus() {
+  Serial.printf("[SPEAKER TX] chunk=%d frames (%.2fms/call, max %d)\n", speakerChunkFrames,
+                (double)speakerChunkFrames * 1000.0 / (double)I2S_SAMPLE_RATE, SPEAKER_CHUNK_FRAMES_MAX);
+}
 
 void printSpeakerTestStatus() {
   Serial.printf(

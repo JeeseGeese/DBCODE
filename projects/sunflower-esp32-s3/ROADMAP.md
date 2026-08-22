@@ -144,6 +144,27 @@ operational). See "V1.1 exit criteria" in `docs/current/V1_1_STATUS.md`.
 
 ## Sunny V1.2 — Touchscreen + UI programming — ACTIVE (Beta 1 checkpoint)
 
+**Status as of 2026-08-18: ACTIVE, and substantially further along than the
+paragraph below describes.** V1.2.1 through V1.2.7 are all COMPLETE and
+physically validated: the three-screen UI (HOME / STATUS / DIAG), the
+SD-streamed animation family and stage power-on, and — superseding this
+section's original "the two projects are electrically unconnected" framing —
+the **body↔display UART link over the touchscreen's P2 connector**, carrying
+Body Lights, all 9 canonical LED modes, Body Brightness, Audio Reactive,
+Audio Motor, Mic Sensitivity, Mic Level telemetry, and hardware-readiness
+state. Normal boot was shortened from ~56-59s to under 2s and the Loading
+screen is now driven by real Body readiness events. **V1.2.8 (integrated
+validation + V1.2 checkpoint) has not been cut.**
+
+Canonical current records: the display project's
+[`docs/DISPLAY_BODY_LINK.md`](../sunny-display-esp32/docs/DISPLAY_BODY_LINK.md)
+(protocol/wiring) and
+[`docs/DISPLAY_HARDWARE.md`](../sunny-display-esp32/docs/DISPLAY_HARDWARE.md)
+(hardware/architecture); the *why* is in
+[`docs/current/ENGINEERING_LESSONS.md`](docs/current/ENGINEERING_LESSONS.md) §11.
+
+The historical framing below is preserved as written at the Beta 1 checkpoint:
+
 **Status as of 2026-08-16: ACTIVE. V1.2.1 (display/touch standalone
 bring-up) is COMPLETE (physically validated). V1.2.2 (touch calibration)
 is COMPLETE** — a real mapping bug (the original model produced

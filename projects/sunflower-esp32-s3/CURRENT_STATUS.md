@@ -5,6 +5,21 @@ history dump. For detail, follow the links below. If you're reading
 this long after its last edit, verify anything load-bearing against
 `git log`/`git status` first.
 
+**Touchscreen/UI addendum (2026-08-21):** the entry below predates the
+body↔display integration. Since then, V1.2.3–V1.2.7 have all shipped and been
+physically validated: the three-screen touchscreen UI (HOME / STATUS / DIAG),
+the SD-streamed animation family, and the **body↔display UART link** over the
+touchscreen's P2 connector — carrying Body Lights, 9 canonical LED modes,
+brightness, Audio Reactive, Audio Motor, mic sensitivity/level, and
+hardware-readiness state, with the Body authoritative for all of it. Normal
+boot was restructured from ~56-59s to under 2s (deep diagnostics preserved as
+on-demand `hardwaretest run` / `micretest run`), and the Loading screen is now
+driven by real Body readiness events. Start here:
+[`docs/current/ENGINEERING_LESSONS.md`](docs/current/ENGINEERING_LESSONS.md) §11
+for the *why*, and the display project's `docs/DISPLAY_BODY_LINK.md` for the
+protocol/wiring. **Speaker/BenchAudio work is in flight in the working tree —
+see [`docs/current/AUDIO_HANDOFF.md`](docs/current/AUDIO_HANDOFF.md).**
+
 **Last updated:** 2026-08-16 — **Sunny V1.1: COMPLETE** (physically
 validated on battery power, checkpointed, tagged `sunny-v1.1`, pushed —
 see `docs/current/V1_1_STATUS.md`). **Sunny V1.2 (touchscreen/UI) is

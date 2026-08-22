@@ -1693,6 +1693,11 @@ constexpr uint32_t SPEAKER_TONE_RAMP_MS = 30;
 constexpr float SPEAKER_TONE_AMPLITUDE_FRACTION = 0.075f;
 constexpr int16_t SPEAKER_TONE_AMPLITUDE = (int16_t)(SPEAKER_TONE_AMPLITUDE_FRACTION * 32767.0f);
 
+// 'speaker sample' (real PCM playback, see TestClipAudio.h/pcmClipSample())
+// fade-in/out -- same pop-avoidance role as SPEAKER_TONE_RAMP_MS above,
+// applied on top of whatever fades already exist inside the recorded clip.
+constexpr uint32_t SPEAKER_SAMPLE_RAMP_MS = 20;
+
 // Whether SpeakerTest plays a one-shot automatic demonstration tone this
 // long after "Digital silence active" first prints. Defaulted OFF
 // 2026-08-01 for the Stage S1 speaker bring-up work -- Sunny's default
@@ -1726,11 +1731,55 @@ constexpr int16_t SPEAKER_SQUARE_AMPLITUDE = (int16_t)(SPEAKER_SQUARE_AMPLITUDE_
 constexpr int SPEAKER_DIAG_CALL_COUNT = 10;
 
 // Frames (L+R pairs) written to the I2S TX DMA buffer per updateSpeakerTest()
-// call -- deliberately small and written every loop() iteration
-// (non-blocking, ticks_to_wait=0) rather than time-paced, so the DMA's own
-// natural drain rate paces actual playback; tx_desc_auto_clear covers any
-// gap if loop() is ever briefly too slow to keep up.
-constexpr int SPEAKER_CHUNK_FRAMES = 64;
+// call, which runs ONCE per loop() iteration. At 16kHz this value IS the
+// amount of audio time each loop() iteration must cover:
+//
+//   64 frames  = 4.0ms   -> loop() must sustain >=250Hz  (OLD -- caused the bug)
+//   256 frames = 16.0ms  -> loop() must sustain >=62.5Hz (CURRENT)
+//
+// ROOT CAUSE this value fixes (physically proven 2026-08-21): at 64 frames,
+// Sunny's real loop() -- LED effects + strip.show() + motor + mic RX + link +
+// behavior -- could not reliably replenish TX inside the 4ms window. The TX
+// DMA ran dry and tx_desc_auto_clear substituted SILENCE, producing repeated
+// short gaps heard as "underwater/glitchy" audio.
+//
+// A previous version of this comment claimed tx_desc_auto_clear "covers any
+// gap if loop() is ever briefly too slow to keep up." That was the mistaken
+// assumption behind the bug: it does not cover the gap, it fills it with
+// silence -- which is precisely the audible defect. Corrected here so the
+// wrong mental model isn't inherited again.
+//
+// Evidence: a live runtime A/B (64 -> 256) mid-playback, same song/amp/speaker/
+// volume/packing/shared-bus, with no reload or reflash, made the audio become
+// clear instantly. Supporting instrumentation at 64: i2s_write always returned
+// in 7-20us and always accepted the full request -- it never once blocked for
+// DMA space, the signature of a perpetually-hungry (starving) buffer. Also
+// measured: maxShowUs=1525 (strip.show alone consumed 1.5ms of the old 4ms
+// budget). Nothing about the shared INMP441 RX + MAX98357A TX architecture,
+// the 32-bit slots, or the 16->32-bit packing needed to change.
+constexpr int SPEAKER_CHUNK_FRAMES = 256;
+// Sizes the stack buffer in feedSpeakerChunk(); the frames actually generated
+// per call is the runtime value (see 'speaker txchunk'), kept as a diagnostic
+// so this can be re-A/B'd live if speaker timing is ever suspect again.
+constexpr int SPEAKER_CHUNK_FRAMES_MAX = 256;
+
+// --- BenchAudio framed loader: UART0 software RX ring ---
+// Requested size for the software RX ring, applied in setup() BEFORE
+// Serial.begin() (it is a silent no-op afterwards). The stock 256-byte ring
+// plus the 128-byte hardware FIFO gives only ~33ms of runway at 115200 --
+// shorter than loop() stalls that are entirely legitimate (AudioAnalyzer's
+// i2s_read() alone is called with a 20ms timeout). Once the ring fills the
+// driver ISR cannot drain the FIFO and bytes are destroyed before
+// Serial.read() sees them, which is how raw binary loads lost data.
+//
+// This alone is NOT the fix -- an oversized ring was tried on its own and did
+// not help, because an unacknowledged sender will outrun any finite buffer.
+// The fix is BenchAudio's per-chunk acknowledgement; this ring is what makes
+// a usefully large chunk safe. BenchAudio takes a quarter of the size
+// actually granted as its chunk bound, so a full chunk plus header leaves the
+// ring ~three-quarters empty. 2KB of DRAM (RAM headroom is ~93%); console
+// parsing is unaffected.
+constexpr int BENCH_SERIAL_RX_RING_BYTES = 2048;
 
 // ============================================================================
 // Speaker diagnostic suite -- human-audible verification commands beyond the

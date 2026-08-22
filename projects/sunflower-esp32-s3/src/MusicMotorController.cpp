@@ -2966,6 +2966,19 @@ const char *dirLetterOrStop() {
 //                       under both names so a log line is self-explanatory
 //                       without cross-referencing this comment.
 void maybePrintDiagnostic(unsigned long now) {
+  // Gated by the debug flag exactly like every other log*Evaluation() in this
+  // file. It previously checked only motor STATE, so 'musicmotor debug off'
+  // never silenced it: ~810 bytes every 150ms (~5.4KB/s) streamed
+  // unconditionally whenever the motor was active. UART0 at 115200 carries
+  // only ~11.5KB/s, so this alone consumed ~47% of console bandwidth -- and
+  // once total output exceeded line rate, Serial.printf blocked inside
+  // uart_write_bytes() waiting for TX ring space, stalling loop() for
+  // seconds (measured maxLoopUs ~7,987,260). That starved the once-per-loop
+  // speaker feeder (playback audibly slowed under Audio Motor) and left the
+  // 128-byte UART RX FIFO undrained (uartFifoOvf=111, binary loads dropped
+  // bytes). Diagnostics preserved in full -- now opt-in via
+  // 'musicmotor debug on'.
+  if (!debugLoggingEnabled) return;
   if (state == MusicMotorState::OFF || state == MusicMotorState::SILENT) return;
   if (now - lastDiagPrintMs < MUSIC_MOTOR_DIAG_PRINT_INTERVAL_MS) return;
   lastDiagPrintMs = now;

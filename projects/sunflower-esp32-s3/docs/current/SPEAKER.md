@@ -8,6 +8,44 @@ CURRENT status only. For the detailed historical bring-up narrative
 `archive/speaker_bringup/` — the useful conclusions from that history
 are extracted below; the raw narrative logs are preserved, not deleted.
 
+## Current validated state (2026-08-21)
+
+**Two production root causes were found and fixed** — see
+`ENGINEERING_LESSONS.md` for the full evidence and the negative results.
+
+1. **TX feed runway**: `SPEAKER_CHUNK_FRAMES` **64 → 256**. 64 frames = ~4ms of
+   audio per `feedSpeakerChunk()` call (which runs once per `loop()`), requiring
+   ≥250Hz loop rate; playback was underwater/glitchy. 256 frames = ~16ms
+   (≥62.5Hz). Proven by a live mid-playback 64→256 A/B that cleared the audio
+   instantly.
+2. **UART TX backpressure**: `MusicMotorController::maybePrintDiagnostic()` was
+   not gated by `debugLoggingEnabled` and streamed ~5.4KB/s whenever the motor
+   was active, blocking `loop()` inside `uart_write_bytes()` (measured
+   `maxLoopUs` ~8s) and slowing playback under Audio Motor. Now gated;
+   `musicmotor` diagnostics are **OFF by default**.
+
+Physically validated after both fixes, **twice**, with the touchscreen connected
+and authoritative for Reactive/Motor state:
+
+| Source | A: bare | B: +Reactive | C: +Motor | D: +Motor+Reactive |
+|---|---|---|---|---|
+| `music1` (procedural) | PASS | PASS | PASS | PASS |
+| **`sunny_soaring_test.wav`** (real 90s PCM) | **PASS** | **PASS** | **PASS** | **PASS** |
+
+The real-WAV run is the authoritative acceptance source: that exact PCM playback
+is what originally exposed both speaker problems, so `music1` passing was never
+sufficient on its own. All four conditions reported good playback — speed,
+pitch, clarity, distortion, underwater/warbly artifacts, pops/clicks/dropouts,
+hiss/buzz and volume all judged acceptable, with normal motor behaviour and no
+audible interference in C or D.
+
+**Speaker scheduler redesign is NOT required** on current evidence — no
+512-frame chunk, no multi-chunk refill, no FreeRTOS audio task, no second I2S
+controller.
+
+**Note:** the residual buzz/static below is a *separate, still-open* issue and
+was NOT one of the two root causes fixed above.
+
 ## Architecture
 
 Shares the microphone's full-duplex I2S bus — see `I2S_ARCHITECTURE.md`.
@@ -24,9 +62,9 @@ See `ELECTRICAL.md` for the full pin table. Summary:
   moved, not GPIO-driven; the firmware's startup sequence requires
   confirming `[SPEAKER] Digital silence active` on serial before this
   is moved from GND.
-- **GAIN**: currently tied to GND — a specific hardware-gain
-  configuration being evaluated. Physically observed to improve
-  loudness somewhat versus the prior (floating/default) configuration.
+- **GAIN**: tied to GND = **12dB** — **physically approved 2026-08-21**, no
+  longer merely "under evaluation". Datasheet gain table: 100k-to-GND=15dB,
+  **GND=12dB**, unconnected=9dB, VDD=6dB, 100k-to-VDD=3dB.
 - **Speaker**: 40mm / 4Ω / 3W full-range. Physically observed to
   perform **substantially better** than the original small toy speaker
   used in earlier bring-up — this alone accounts for some of the
@@ -180,6 +218,142 @@ source before writing anything:
   physically exercised yet.
 - **Do not claim a proven root cause for the residual buzz anywhere in
   this project.** It remains genuinely open.
+
+## BenchAudio WAV loader — framed transfer (fixed and validated 2026-08-21)
+
+Loads a real PCM clip from the PC into PSRAM over UART0, then plays it through
+the existing `PCM_CLIP` scheduler (`startSpeakerPlayBuffer()`) — there is no
+second playback engine. Host tool: `tools/bench_wav_load.py`. Device side:
+`src/BenchAudio.cpp`. Never runs automatically; `speaker wav ...` only.
+
+### Root cause of the old loader failure — a stale timestamp, not the UART
+
+The previous unacknowledged byte-blast never once completed a 2,880,000-byte
+load. It died at 0/120/240/480/600 bytes with no reproducible pattern, and the
+investigation reasonably read that as UART RX overflow: bytes *were* being lost
+somewhere, `uartFifoOvf=111` had been measured, and the 128-byte hardware FIFO
+fills in 11ms at 115200.
+
+The actual mechanism was neither the FIFO nor the ring buffer:
+
+```
+loop() {
+    unsigned long now = millis();      // sampled FIRST
+    pollSerialDispatcher();            // ...feeds bytes, stamps lastByteMs = millis()
+    ...
+    updateBenchAudio(now);             // compares a STALE now against a FRESH stamp
+}
+```
+
+Whenever a millisecond boundary fell between `now = millis()` and a byte being
+consumed, `lastByteMs` ended up **1ms ahead of `now`**. The unsigned expression
+`now - lastByteMs` then underflowed to ~4,294,967,295, which trivially exceeds
+any threshold, and the 15-second stall timeout fired **immediately**. The device
+aborted itself, mid-transfer, on a coin flip against the millisecond tick — which
+is exactly why the stall points looked random and why every buffer-size and
+host-transport change failed to move them.
+
+**The bytes were arriving correctly the entire time.** And because the abort
+dropped straight back to console parsing, the host's still-in-flight PCM landed
+in the command parser — the origin of the emergency-stop / LED MAP / 7,375-`[CMD]`
+storms. One timestamp bug produced both symptoms.
+
+Fixed in `BenchAudio.cpp` by `elapsedAtLeast()`, which casts the unsigned
+difference to signed: a stamp slightly ahead of `now` reads as "no time has
+passed", while a genuine 49-day `millis()` rollover still yields a correct small
+positive difference.
+
+> **Lesson:** an earlier audit checked this bookkeeping for `millis()` *rollover*
+> safety — which the unsigned form does handle — and concluded it was sound. The
+> case it missed was a caller passing a timestamp sampled **earlier in the same
+> iteration** than the stamp being compared. Any `now` threaded down from the top
+> of `loop()` and compared against a value stamped later in that same iteration
+> is vulnerable to this. Rollover-safe and stale-caller-safe are not the same
+> property.
+
+### Protocol
+
+Framing never relies on newlines inside binary data — headers are ASCII and
+newline-terminated, payloads are **counted**, never delimiter-scanned.
+
+```
+HOST  speaker wav load <totalBytes>
+BODY  [BENCH AUDIO] READY <totalBytes> <maxChunk> <ringBytes>
+HOST  BW <offset> <size>\n  + exactly <size> raw bytes
+BODY  ACK <nextOffset>                                   (repeat)
+HOST  BE
+BODY  [BENCH AUDIO] COMPLETE <bytes> (<secs>) chunks=<n> peak=<n> rms=<n>
+```
+
+`<offset>` must equal exactly what Body already holds. A mismatch is a hard
+error, never a seek — Body will not silently resynchronise to a host that has
+lost track of its own position and leave a hole in the PCM.
+
+**Flow control is the point.** One bounded chunk is in flight at a time and the
+host will not send the next until Body confirms the byte offset it now holds. A
+`loop()` stall then costs latency instead of data — which matters because stalls
+of tens of milliseconds are legitimate here (`AudioAnalyzer`'s `i2s_read()` alone
+is called with a 20ms timeout). Chunk size is **derived, not guessed**: Body
+takes a quarter of the RX ring size `Serial.setRxBufferSize()` actually granted,
+so a full chunk plus header leaves the ring ~three-quarters empty.
+
+`Serial.setRxBufferSize(BENCH_SERIAL_RX_RING_BYTES)` **must precede
+`Serial.begin()`** — it is a silent no-op afterwards, and it returns the size
+genuinely in force. Body reports that real figure in its `READY` line, so a ring
+that failed to grow degrades the loader to smaller chunks instead of silently
+corrupting a transfer. (A previous `setRxBufferSize(8192)` experiment appeared to
+"not help"; the port now reports `ring=2048`, so that earlier call was very
+likely a no-op.)
+
+### Parser-safety invariant — structural, not best-effort
+
+> **RAW BINARY AUDIO MUST NEVER BE INTERPRETED AS SUNNY COMMANDS.**
+
+From the moment `speaker wav load` is accepted until Body reports returning to
+idle, `isBenchAudioReceiving()` stays true and `pollSerialDispatcher()` diverts
+**every** byte — including between chunks, and including the entire post-abort
+period. States: `HEADER` / `PAYLOAD` / **`DRAIN`**.
+
+`DRAIN` is what the old design lacked. Every failure path (timeout, offset
+mismatch, bad length, oversized chunk, malformed header, host disconnect,
+`speaker wav abort`) routes through it, swallowing and discarding everything
+until the line has been **provably quiet** for `BENCH_DRAIN_QUIET_MS`. A host
+still pushing PCM merely extends the drain; it can never shorten it. Recovery
+therefore always lands on a clean framing boundary rather than mid-PCM.
+
+### Measured results (2026-08-21, real hardware)
+
+| | |
+|---|---|
+| Payload | `sunny_soaring_test.wav` — 16kHz/16-bit/mono, 90.00s, **2,880,000 bytes** |
+| RX ring / chunk | 2048 / 512 (derived), 5,625 chunks |
+| Transfer | **2,880,000 sent, 2,880,000 confirmed, COMPLETE** |
+| Duration | **292.0s** @ 9,863 B/s — 86% of the 11,520 B/s line-rate ceiling |
+| Errors / retries | 0 / 0 |
+| Parser usable after | YES |
+
+**Abort/parser-safety test** (`--truncate-at`, which reproduces the historical
+failure: cut a chunk short, then keep blasting as an oblivious host would).
+6,000 bytes of residual PCM containing **16× `k` (emergency stop)**, 35× `6`
+(LED MAP), 31× `2` (motor priority), 22× `3`, 23× `5`, 15× `f`, 32× `?` and 17×
+`\n`:
+
+- transfer invalidated: **YES** · drained and restored: **YES**
+- parser usable afterwards: **YES**
+- binary interpreted as commands: **NONE**
+
+**Playback of the loaded clip** (`speaker wav loop`, verified at the same time):
+`i2s_get_clk = 16000.0 Hz`, `GPIO16 func_out_sel=25 match=1`, feed calls
+`requestedBytes=2048 writtenBytes=2048 SUCCESS` (2048 B = 256 frames x 2ch x 4B,
+confirming the 256-frame chunk is genuinely in force), and 16-bit packing
+`-14 -> 0xFFF20000` matching the earlier bit-level trace. The `[SPEAKER DIAG]`
+burst at playback start is a **bounded one-shot** (exactly 10 feed traces, then
+silent), not a repeating flood -- deliberately so, given that an unbounded
+diagnostic flood was speaker root cause #2.
+
+**Status: this is the known-good Sunny WAV/audio baseline** (tagged
+`sunny-audio-stable-v1`). The loader is no longer "unfinished" or
+"not-production-safe" -- earlier handoff notes saying so are superseded.
 
 ## Speaker diagnostic commands (`SpeakerTest.cpp`, via `Controls.cpp`)
 

@@ -14,6 +14,7 @@
 #include "sunny_railrider_frames.h"
 #include "sunny_stage_cues.h"  // approved timing/offsets only -- frame PIXELS live on microSD
 #include "LinkManager.h"       // body <-> display link -- fully wired; see LinkManager.h's protocol comment
+#include "AudioUiState.h"    // DIAG -> AUDIO LAB screen state; pure logic, no LVGL/UART (see its header)
 
 // ---------------------------------------------------------------------------
 // TEMPORARY — V1.2.3 three-screen UI (2026-08-16, uncommitted).
@@ -82,6 +83,7 @@ constexpr int STATUS_DIAG_CONTENT_TOP_Y = 100;
 lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
 lv_obj_t *diagScreen = nullptr;
+lv_obj_t *audioScreen = nullptr;  // DIAG sub-screen (AUDIO LAB) -- not a 4th nav destination
 lv_obj_t *sunnySprite = nullptr;   // the ONE Sunny foreground layer -- idle sprite or SD frame
 lv_obj_t *homeBgImage = nullptr;     // Home's baked light-mode background (hidden in dark/party)
 lv_obj_t *homeHeaderImage = nullptr;  // the fully-lit runtime header (hidden during stage power-on)
@@ -89,6 +91,7 @@ lv_obj_t *homeHeaderImage = nullptr;  // the fully-lit runtime header (hidden du
 void showHomeScreen();
 void showStatusScreen();
 void showDiagScreen();
+void showAudioScreen();  // DIAG -> AUDIO LAB
 void applyTheme(int mode);         // 0=LIGHT 1=DARK 2=PARTY (defined below)
 void startIdleAnimation();
 void startHeadbangAnimation();
@@ -796,7 +799,7 @@ void applyTheme(int mode) {
   }
   uint32_t bg = mode == 0 ? COL_CREAM : (mode == 1 ? 0x1C1917 : 0x1B1420);
   uint32_t grad = mode == 2 ? 0x46215C : bg;  // party: subtle purple vertical festival gradient
-  lv_obj_t *screens[] = {homeScreen, statusScreen, diagScreen};
+  lv_obj_t *screens[] = {homeScreen, statusScreen, diagScreen, audioScreen};
   for (lv_obj_t *scr : screens) {
     if (!scr) continue;
     lv_obj_set_style_bg_color(scr, lv_color_hex(bg), 0);
@@ -1152,6 +1155,171 @@ lv_obj_t *makeLabel(lv_obj_t *parent, const char *text, uint32_t color) {
   lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
   return label;
 }
+
+// A RAISED, obviously-tappable navigation card -- the counterpart to
+// makePanel(). The two carry a deliberate, load-bearing distinction:
+//
+//     makePanel()   flat white paper  -> information / settings content
+//     makeNavCard() raised sunny card -> TAP ME, this opens another screen
+//
+// Only navigation/action entries get this treatment. Restyling the ordinary
+// panels to match would destroy the very signal this exists to send.
+//
+// ---------------------------------------------------------------------------
+// HOW THE DEPTH IS BUILT -- real geometry, not a shadow
+// ---------------------------------------------------------------------------
+// A first version used lv_obj_set_style_shadow_*. On this 320x240 TFT it was
+// effectively invisible: the card read as "a white panel with a sunflower
+// outline", not as a control. LVGL's shadow is a soft alpha halo, and soft
+// low-contrast gradients are exactly what this panel renders worst.
+//
+// So the depth is made of ACTUAL STACKED OBJECTS, which the panel cannot fail
+// to draw. Three nested layers, sized purely by asymmetric padding:
+//
+//     base  (orange)   pad: top 0      left 0      bottom DEPTH  right DEPTH
+//       hl  (white)    pad: top HILITE left HILITE bottom 0      right 0
+//         face         the actual card surface, border + gradient + content
+//
+// Because each layer only pads two sides, the layer beneath peeks out along
+// exactly those edges -- orange along the bottom/right (the card's THICKNESS,
+// catching less light) and white along the top/left (the lit edge). That is
+// the physical read the design asks for, drawn as hard edges with no blur.
+//
+// Colours are the established pairing, not new inventions: sunflower border
+// with an orange edge is the same accent combination the sliders already use
+// (SUNFLOWER indicator + ORANGE knob). Orange is substantially darker in value
+// than cream, so it reads as depth while staying inside the Sunny palette --
+// no arbitrary grey is introduced.
+//
+// PRESSED simply INVERTS both paddings. The face travels down-right into its
+// base, the orange thickness collapses to nothing, and the white highlight
+// flips to the bottom/right -- which is what a genuinely sunken surface looks
+// like under a top-left light. Total outer size is unchanged in both states,
+// so pressing never reflows the page.
+//
+// Typography: this project compiles montserrat 10/12/14 with NO bold cut, and
+// flash is ~94.5%, so hierarchy is made from size + case + colour + tracking
+// rather than weight.
+constexpr int NAV_CARD_DEPTH = 4;      // orange thickness along bottom/right
+constexpr int NAV_CARD_HILITE = 2;     // white lit edge along top/left
+
+// Released <-> pressed is only these four paddings, applied to the two outer
+// layers. Kept in one place so the two states can never drift apart.
+void styleNavCardState(lv_obj_t *base, bool pressed) {
+  lv_obj_t *hl = lv_obj_get_child(base, 0);
+  int d = NAV_CARD_DEPTH, h = NAV_CARD_HILITE;
+  lv_obj_set_style_pad_top(base, pressed ? d : 0, 0);
+  lv_obj_set_style_pad_left(base, pressed ? d : 0, 0);
+  lv_obj_set_style_pad_bottom(base, pressed ? 0 : d, 0);
+  lv_obj_set_style_pad_right(base, pressed ? 0 : d, 0);
+  if (!hl) return;
+  lv_obj_set_style_pad_top(hl, pressed ? 0 : h, 0);
+  lv_obj_set_style_pad_left(hl, pressed ? 0 : h, 0);
+  lv_obj_set_style_pad_bottom(hl, pressed ? h : 0, 0);
+  lv_obj_set_style_pad_right(hl, pressed ? h : 0, 0);
+}
+
+lv_obj_t *makeNavCard(lv_obj_t *parent, const char *title, const char *subtitle, lv_event_cb_t onClick) {
+  // --- Layer 1: the base. Its exposed bottom/right edge IS the card thickness.
+  lv_obj_t *base = lv_obj_create(parent);
+  lv_obj_remove_style_all(base);
+  lv_obj_set_width(base, lv_pct(100));
+  lv_obj_set_height(base, LV_SIZE_CONTENT);
+  lv_obj_set_style_radius(base, 12, 0);
+  lv_obj_set_style_bg_color(base, lv_color_hex(COL_ORANGE), 0);
+  lv_obj_set_style_bg_opa(base, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(base, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(base, LV_OBJ_FLAG_CLICKABLE);
+
+  // --- Layer 2: the lit top/left edge.
+  lv_obj_t *hl = lv_obj_create(base);
+  lv_obj_remove_style_all(hl);
+  lv_obj_set_width(hl, lv_pct(100));
+  lv_obj_set_height(hl, LV_SIZE_CONTENT);
+  lv_obj_set_style_radius(hl, 12, 0);
+  lv_obj_set_style_bg_color(hl, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_opa(hl, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(hl, LV_OBJ_FLAG_SCROLLABLE);
+
+  // --- Layer 3: the card face.
+  lv_obj_t *face = lv_obj_create(hl);
+  lv_obj_remove_style_all(face);
+  lv_obj_set_width(face, lv_pct(100));
+  lv_obj_set_height(face, LV_SIZE_CONTENT);
+  lv_obj_set_style_radius(face, 12, 0);
+  lv_obj_set_style_bg_opa(face, LV_OPA_COVER, 0);
+  // Lit face falling into shade -- and deliberately NOT the flat COL_PAPER an
+  // informational panel uses, so the two are separable at a glance.
+  lv_obj_set_style_bg_color(face, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_grad_color(face, lv_color_hex(COL_CREAM), 0);
+  lv_obj_set_style_bg_grad_dir(face, LV_GRAD_DIR_VER, 0);
+  // Border weight unchanged at 2px -- the missing cue was depth, not outline.
+  lv_obj_set_style_border_color(face, lv_color_hex(COL_SUNFLOWER), 0);
+  lv_obj_set_style_border_opa(face, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(face, 2, 0);
+  lv_obj_set_style_pad_all(face, 10, 0);
+  lv_obj_set_flex_flow(face, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(face, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(face, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *textColumn = lv_obj_create(face);
+  lv_obj_remove_style_all(textColumn);
+  lv_obj_set_width(textColumn, 230);
+  lv_obj_set_height(textColumn, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(textColumn, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(textColumn, 2, 0);
+  lv_obj_clear_flag(textColumn, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *titleLabel = makeLabel(textColumn, title, COL_CHARCOAL);
+  lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_letter_space(titleLabel, 1, 0);
+  lv_obj_t *subtitleLabel = makeLabel(textColumn, subtitle, COL_MUTED);
+  lv_obj_set_style_text_font(subtitleLabel, &lv_font_montserrat_12, 0);
+
+  lv_obj_t *chevron = makeLabel(face, LV_SYMBOL_RIGHT, COL_ORANGE);
+  lv_obj_set_style_text_font(chevron, &lv_font_montserrat_14, 0);
+
+  // ---- POINTER OWNERSHIP -------------------------------------------------
+  // lv_obj_create() sets LV_OBJ_FLAG_CLICKABLE by DEFAULT (lv_obj.c:584), and
+  // LVGL hit-tests the TOPMOST clickable object under the finger. So every
+  // decorative layer added above silently outranked the card itself: the press
+  // landed on `face` (or `textColumn`), `base` never saw PRESSED/RELEASED/
+  // CLICKED, and the card therefore neither sank nor navigated.
+  //
+  // The fix is to make the decorative layers non-clickable so hit-testing falls
+  // through to the one object that owns the behaviour. That keeps a single
+  // authoritative click target rather than duplicating handlers onto every
+  // layer, and it is why the labels never needed touching -- lv_label's own
+  // constructor already removes CLICKABLE (lv_label.c:762).
+  // Verified at runtime when this was diagnosed: the layers reported
+  // base=1 hl=1 face=1 text=1 before these three lines, and base=1 hl=0 face=0
+  // text=0 after -- at which point the press finally reached `base`.
+  lv_obj_clear_flag(hl, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(face, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(textColumn, LV_OBJ_FLAG_CLICKABLE);
+
+  styleNavCardState(base, false);
+
+  // The travel is driven by explicit press events rather than LV_STATE_PRESSED
+  // styles, because the padding being animated lives on the two PARENT layers
+  // -- a pressed style on the base cannot reach the highlight layer's padding.
+  // PRESS_LOST is handled too, so dragging off the card releases it visually
+  // instead of leaving it stuck down.
+  lv_obj_add_event_cb(base, [](lv_event_t *e) {
+    styleNavCardState(static_cast<lv_obj_t *>(lv_event_get_target(e)), true);
+  }, LV_EVENT_PRESSED, nullptr);
+  lv_obj_add_event_cb(base, [](lv_event_t *e) {
+    styleNavCardState(static_cast<lv_obj_t *>(lv_event_get_target(e)), false);
+  }, LV_EVENT_RELEASED, nullptr);
+  lv_obj_add_event_cb(base, [](lv_event_t *e) {
+    styleNavCardState(static_cast<lv_obj_t *>(lv_event_get_target(e)), false);
+  }, LV_EVENT_PRESS_LOST, nullptr);
+
+  if (onClick) lv_obj_add_event_cb(base, onClick, LV_EVENT_CLICKED, nullptr);
+  lv_obj_set_ext_click_area(base, 4);
+  return base;
+}
+
 
 // "Label + description on the left, switch on the right" -- SunnyToggle.
 // Returns the switch object so a caller that needs to wire it to a real
@@ -1742,6 +1910,487 @@ void applyBrightnessPercent(int pct, bool logIt) {
   }
 }
 
+// ================= DIAG -> AUDIO LAB (Audio / Recorder) =================
+// A SUB-SCREEN of DIAG, not a fourth nav item: it is built on the same
+// buildStageScreen() shell as HOME/STATUS/DIAG (identical header art, identical
+// nav hitbox geometry) and keeps DIAG lit in the nav via
+// addNavSelectionOverlay(audioScreen, 2), so the top-level navigation stays
+// exactly HOME | STATUS | DIAG. Tapping DIAG from here returns to DIAG through
+// the standard hitbox -- no special back-routing needed -- and an explicit
+// "< DIAG" affordance sits at the top of the page for discoverability.
+//
+// Every widget below reads and writes ONLY AudioUiState.h. No widget knows
+// about UART, LinkManager or the Body's audio firmware; wiring those up later
+// means implementing that header's functions, not editing this screen.
+// The Body's validated Record/Playback V1 is untouched by this file.
+//
+// Layout target is the real 320x240 panel: content column is 304px wide inside
+// buildStageScreen()'s 8px horizontal padding, panels add 10px of their own, so
+// controls lay out against a 284px inner width. Buttons are 40px tall with
+// ext_click_area padding on top -- comfortably finger-sized on the resistive
+// panel rather than shrunk to fit everything on one screenful. The page scrolls
+// vertically, which buildStageScreen() already provides.
+
+namespace audioui {
+constexpr int PANEL_INNER_W = 284;
+constexpr int BTN_H = 40;
+constexpr uint32_t COL_REC_RED = 0xE5534B;  // same red the HEADBANG mode button uses
+
+// Widgets that need refreshing when state changes. Held rather than re-built so
+// a state change never re-creates the page under the user's finger.
+lv_obj_t *stateChip = nullptr;
+lv_obj_t *stateChipLabel = nullptr;
+lv_obj_t *elapsedLabel = nullptr;
+lv_obj_t *micLevelBar = nullptr;
+lv_obj_t *loopButton = nullptr;
+lv_obj_t *loopButtonLabel = nullptr;
+lv_obj_t *selectedNameLabel = nullptr;
+lv_obj_t *categoryTabs[2] = {nullptr, nullptr};
+lv_obj_t *libraryList = nullptr;
+lv_obj_t *fxCards[AUDIO_FX_COUNT] = {};
+lv_obj_t *confirmOverlay = nullptr;
+
+void refreshAll();
+
+// ---- Small builders in the established styling language ----
+
+lv_obj_t *makeRow(lv_obj_t *parent, lv_flex_align_t justify) {
+  lv_obj_t *row = lv_obj_create(parent);
+  lv_obj_remove_style_all(row);
+  lv_obj_set_width(row, lv_pct(100));
+  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, justify, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  return row;
+}
+
+lv_obj_t *makeAudioButton(lv_obj_t *parent, const char *text, int width, uint32_t bg, uint32_t fg,
+                          lv_event_cb_t cb, void *userData) {
+  lv_obj_t *button = lv_button_create(parent);
+  lv_obj_set_size(button, width, BTN_H);
+  lv_obj_set_style_radius(button, 10, 0);
+  lv_obj_set_style_bg_color(button, lv_color_hex(bg), 0);
+  lv_obj_set_style_shadow_width(button, 0, 0);
+  lv_obj_t *label = lv_label_create(button);
+  lv_label_set_text(label, text);
+  lv_obj_set_style_text_color(label, lv_color_hex(fg), 0);
+  lv_obj_set_style_text_font(label, &lv_font_montserrat_12, 0);
+  lv_obj_center(label);
+  if (cb) lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, userData);
+  lv_obj_set_ext_click_area(button, 4);  // resistive-finger forgiveness, same idea as the Diag sliders
+  return button;
+}
+
+// ---- Destructive-action confirmation ----
+// DELETE and RENAME never act on the first tap. A scrim covers the page (so a
+// stray tap lands on the scrim, not on whatever is underneath) and the
+// confirming button is the one that carries the destructive colour. This is the
+// "intentional confirmation" the design calls for, built from the same panel /
+// button language as the rest of the screen rather than a stock LVGL msgbox.
+void closeConfirmOverlay() {
+  if (confirmOverlay) {
+    lv_obj_delete(confirmOverlay);
+    confirmOverlay = nullptr;
+  }
+}
+
+void showConfirmOverlay(const char *title, const char *detail, const char *confirmText, uint32_t confirmColor,
+                        lv_event_cb_t onConfirm) {
+  closeConfirmOverlay();
+  confirmOverlay = lv_obj_create(audioScreen);
+  lv_obj_remove_style_all(confirmOverlay);
+  lv_obj_set_pos(confirmOverlay, 0, 0);
+  lv_obj_set_size(confirmOverlay, 320, 240);
+  lv_obj_set_style_bg_color(confirmOverlay, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(confirmOverlay, LV_OPA_50, 0);
+  lv_obj_add_flag(confirmOverlay, LV_OBJ_FLAG_CLICKABLE);  // swallows taps meant for the page below
+  lv_obj_clear_flag(confirmOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *dialog = lv_obj_create(confirmOverlay);
+  lv_obj_remove_style_all(dialog);
+  lv_obj_set_size(dialog, 268, LV_SIZE_CONTENT);
+  lv_obj_align(dialog, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(dialog, lv_color_hex(COL_PAPER), 0);
+  lv_obj_set_style_bg_opa(dialog, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(dialog, 12, 0);
+  lv_obj_set_style_border_color(dialog, lv_color_hex(COL_CHARCOAL), 0);
+  lv_obj_set_style_border_opa(dialog, LV_OPA_20, 0);
+  lv_obj_set_style_border_width(dialog, 1, 0);
+  lv_obj_set_style_pad_all(dialog, 12, 0);
+  lv_obj_set_flex_flow(dialog, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(dialog, 8, 0);
+  lv_obj_clear_flag(dialog, LV_OBJ_FLAG_SCROLLABLE);
+
+  makeLabel(dialog, title, COL_CHARCOAL);
+  lv_obj_t *detailLabel = makeLabel(dialog, detail, COL_MUTED);
+  lv_label_set_long_mode(detailLabel, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(detailLabel, lv_pct(100));
+
+  lv_obj_t *buttons = makeRow(dialog, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  makeAudioButton(buttons, "CANCEL", 112, COL_CHARCOAL, 0xFFFFFF,
+                  [](lv_event_t *) { closeConfirmOverlay(); }, nullptr);
+  makeAudioButton(buttons, confirmText, 112, confirmColor, 0xFFFFFF, onConfirm, nullptr);
+}
+
+// ---- Library list ----
+// Rebuilt on selection/category change because the row set itself changes; the
+// rest of the page is refreshed in place.
+void rebuildLibraryList() {
+  if (!libraryList) return;
+  lv_obj_clean(libraryList);
+  AudioCategory category = audioSelectedCategory();
+  int count = audioLibraryCount(category);
+  if (count == 0) {
+    makeLabel(libraryList, "No files.", COL_MUTED);
+    return;
+  }
+  for (int i = 0; i < count; i++) {
+    const AudioFileEntry *entry = audioLibraryItem(category, i);
+    if (!entry) continue;
+    lv_obj_t *rowCard = lv_obj_create(libraryList);
+    lv_obj_remove_style_all(rowCard);
+    lv_obj_set_width(rowCard, lv_pct(100));
+    lv_obj_set_height(rowCard, 34);
+    lv_obj_set_style_radius(rowCard, 8, 0);
+    lv_obj_set_style_pad_hor(rowCard, 8, 0);
+    lv_obj_set_flex_flow(rowCard, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(rowCard, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(rowCard, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(rowCard, LV_OBJ_FLAG_CLICKABLE);
+    // Identical selected-state language to the LED-mode / background cards.
+    styleChoiceCard(rowCard, i == audioSelectedIndex());
+    lv_obj_t *name = makeLabel(rowCard, entry->name, COL_CHARCOAL);
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_12, 0);
+    char duration[12];
+    audioFormatDuration(duration, sizeof(duration), entry->durationSec);
+    lv_obj_t *durationLabel = makeLabel(rowCard, duration, COL_MUTED);
+    lv_obj_set_style_text_font(durationLabel, &lv_font_montserrat_12, 0);
+    lv_obj_set_ext_click_area(rowCard, 2);
+    lv_obj_add_event_cb(rowCard, [](lv_event_t *e) {
+      int index = (int)(intptr_t)lv_event_get_user_data(e);
+      logNavTouch("AUDIO FILE");
+      selectAudioFile(audioSelectedCategory(), index);
+      rebuildLibraryList();
+      refreshAll();
+    }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+}
+
+// ---- Whole-page state sync ----
+// ONE function owns every state-dependent visual, so the screen can never drift
+// out of sync with AudioUiState no matter which control caused the change.
+void refreshAll() {
+  AudioTransport state = audioTransportState();
+  uint32_t chipColor = COL_GREEN;
+  if (state == AudioTransport::RECORDING) chipColor = COL_REC_RED;
+  else if (state == AudioTransport::PLAYING) chipColor = COL_SUNFLOWER;
+  else if (state == AudioTransport::STOPPED) chipColor = COL_MUTED;
+  if (stateChip) lv_obj_set_style_bg_color(stateChip, lv_color_hex(chipColor), 0);
+  if (stateChipLabel) lv_label_set_text(stateChipLabel, audioTransportName());
+
+  if (elapsedLabel) {
+    char buffer[12];
+    audioFormatDuration(buffer, sizeof(buffer), audioElapsedSeconds(millis()));
+    lv_label_set_text(elapsedLabel, buffer);
+    lv_obj_set_style_text_color(elapsedLabel,
+                                lv_color_hex(state == AudioTransport::RECORDING ? COL_REC_RED : COL_CHARCOAL), 0);
+  }
+
+  // Mic level is deliberately inert: no real level is available until the Body
+  // link is wired, and showing a moving bar would be inventing data.
+  if (micLevelBar) lv_bar_set_value(micLevelBar, 0, LV_ANIM_OFF);
+
+  if (loopButton) {
+    bool on = audioLoopEnabled();
+    lv_obj_set_style_bg_color(loopButton, lv_color_hex(on ? COL_SUNFLOWER : COL_CHARCOAL), 0);
+    if (loopButtonLabel) lv_obj_set_style_text_color(loopButtonLabel, lv_color_hex(on ? COL_CHARCOAL : 0xFFFFFF), 0);
+  }
+
+  for (int i = 0; i < 2; i++)
+    if (categoryTabs[i]) styleChoiceCard(categoryTabs[i], i == (int)audioSelectedCategory());
+
+  if (selectedNameLabel) {
+    const AudioFileEntry *file = audioSelectedFile();
+    lv_label_set_text(selectedNameLabel, file ? file->name : "Nothing selected");
+  }
+
+  for (int i = 0; i < AUDIO_FX_COUNT; i++)
+    if (fxCards[i]) styleChoiceCard(fxCards[i], i == (int)audioPlaybackFx());
+}
+
+// ---- Panels ----
+
+void buildHeaderPanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+
+  lv_obj_t *back = makeLabel(panel, "< DIAG", COL_MUTED);
+  lv_obj_set_style_text_font(back, &lv_font_montserrat_12, 0);
+  lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(back, 10);  // small glyph, generous target
+  lv_obj_add_event_cb(back, [](lv_event_t *) {
+    logNavTouch("AUDIO BACK");
+    showDiagScreen();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *titleRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  makeLabel(titleRow, "AUDIO LAB", COL_CHARCOAL);
+
+  stateChip = lv_obj_create(titleRow);
+  lv_obj_remove_style_all(stateChip);
+  lv_obj_set_size(stateChip, 92, 24);
+  lv_obj_set_style_radius(stateChip, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_opa(stateChip, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(stateChip, LV_OBJ_FLAG_SCROLLABLE);
+  stateChipLabel = lv_label_create(stateChip);
+  lv_obj_set_style_text_color(stateChipLabel, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_text_font(stateChipLabel, &lv_font_montserrat_10, 0);
+  lv_obj_center(stateChipLabel);
+
+  lv_obj_t *meterRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  elapsedLabel = makeLabel(meterRow, "0:00", COL_CHARCOAL);
+  lv_obj_t *micColumn = lv_obj_create(meterRow);
+  lv_obj_remove_style_all(micColumn);
+  lv_obj_set_size(micColumn, 200, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(micColumn, LV_FLEX_FLOW_COLUMN);
+  lv_obj_clear_flag(micColumn, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *micCaption = makeLabel(micColumn, "MIC LEVEL", COL_MUTED);
+  lv_obj_set_style_text_font(micCaption, &lv_font_montserrat_10, 0);
+  micLevelBar = lv_bar_create(micColumn);
+  lv_obj_set_size(micLevelBar, 200, 8);
+  lv_bar_set_range(micLevelBar, 0, 100);
+  lv_obj_set_style_bg_color(micLevelBar, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
+}
+
+void buildRecorderPanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "RECORDER", COL_MUTED);
+
+  lv_obj_t *row = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  makeAudioButton(row, LV_SYMBOL_STOP " STOP", 90, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO STOP");
+    if (audioTransportState() == AudioTransport::RECORDING) recordStop(millis());
+    else stopPlayback();
+    refreshAll();
+  }, nullptr);
+  makeAudioButton(row, "REC", 90, COL_REC_RED, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO RECORD");
+    recordStart(millis());
+    refreshAll();
+  }, nullptr);
+  makeAudioButton(row, LV_SYMBOL_PLAY " PLAY", 90, COL_GREEN, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO PLAY");
+    playSelected(millis());
+    refreshAll();
+  }, nullptr);
+
+  lv_obj_t *loopRow = makeRow(panel, LV_FLEX_ALIGN_CENTER);
+  loopButton = makeAudioButton(loopRow, LV_SYMBOL_LOOP " LOOP", PANEL_INNER_W, COL_CHARCOAL, 0xFFFFFF,
+                               [](lv_event_t *) {
+                                 logNavTouch("AUDIO LOOP");
+                                 setLoop(!audioLoopEnabled());
+                                 refreshAll();
+                               }, nullptr);
+  loopButtonLabel = lv_obj_get_child(loopButton, 0);
+}
+
+void buildLibraryPanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "AUDIO LIBRARY", COL_MUTED);
+
+  lv_obj_t *tabs = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  static const char *tabNames[2] = {"SONGS", "RECORDINGS"};
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *tab = lv_obj_create(tabs);
+    lv_obj_remove_style_all(tab);
+    lv_obj_set_size(tab, 139, 32);
+    lv_obj_set_style_radius(tab, 10, 0);
+    lv_obj_clear_flag(tab, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(tab, LV_OBJ_FLAG_CLICKABLE);
+    styleChoiceCard(tab, i == (int)audioSelectedCategory());
+    lv_obj_t *label = lv_label_create(tab);
+    lv_label_set_text(label, tabNames[i]);
+    lv_obj_set_style_text_color(label, lv_color_hex(COL_CHARCOAL), 0);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_12, 0);
+    lv_obj_center(label);
+    categoryTabs[i] = tab;
+    lv_obj_add_event_cb(tab, [](lv_event_t *e) {
+      int index = (int)(intptr_t)lv_event_get_user_data(e);
+      logNavTouch("AUDIO CATEGORY");
+      setAudioCategory(index == 0 ? AudioCategory::SONGS : AudioCategory::RECORDINGS);
+      rebuildLibraryList();
+      refreshAll();
+    }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+
+  libraryList = lv_obj_create(panel);
+  lv_obj_remove_style_all(libraryList);
+  lv_obj_set_width(libraryList, lv_pct(100));
+  lv_obj_set_height(libraryList, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(libraryList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(libraryList, 6, 0);
+  lv_obj_clear_flag(libraryList, LV_OBJ_FLAG_SCROLLABLE);
+  rebuildLibraryList();
+}
+
+void buildSelectedPanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "SELECTED", COL_MUTED);
+  selectedNameLabel = makeLabel(panel, "Nothing selected", COL_CHARCOAL);
+  lv_obj_set_style_text_font(selectedNameLabel, &lv_font_montserrat_12, 0);
+  lv_label_set_long_mode(selectedNameLabel, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(selectedNameLabel, lv_pct(100));
+
+  lv_obj_t *row = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  makeAudioButton(row, "PLAY", 90, COL_GREEN, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO SEL PLAY");
+    playSelected(millis());
+    refreshAll();
+  }, nullptr);
+  makeAudioButton(row, "STOP", 90, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO SEL STOP");
+    stopPlayback();
+    refreshAll();
+  }, nullptr);
+  makeAudioButton(row, "LOOP", 90, COL_SUNFLOWER, COL_CHARCOAL, [](lv_event_t *) {
+    logNavTouch("AUDIO SEL LOOP");
+    setLoop(!audioLoopEnabled());
+    refreshAll();
+  }, nullptr);
+
+  lv_obj_t *editRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  makeAudioButton(editRow, "RENAME", 139, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO RENAME");
+    const AudioFileEntry *file = audioSelectedFile();
+    if (!file) return;
+    static char preview[AUDIO_NAME_MAX];
+    snprintf(preview, sizeof(preview), "%s", file->name);
+    char *dot = strrchr(preview, '.');
+    if (dot) *dot = '\0';
+    strncat(preview, "_v2", sizeof(preview) - strlen(preview) - 1);
+    static char detail[80];
+    snprintf(detail, sizeof(detail), "Rename to %s? (mock -- keyboard entry arrives with SD support)", preview);
+    showConfirmOverlay("Rename file", detail, "RENAME", COL_SUNFLOWER, [](lv_event_t *) {
+      renameSelectedFile(preview);
+      closeConfirmOverlay();
+      rebuildLibraryList();
+      refreshAll();
+    });
+  }, nullptr);
+  makeAudioButton(editRow, "DELETE", 139, COL_REC_RED, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("AUDIO DELETE");
+    const AudioFileEntry *file = audioSelectedFile();
+    if (!file) return;
+    static char detail[80];
+    snprintf(detail, sizeof(detail), "Delete %s? This cannot be undone.", file->name);
+    showConfirmOverlay("Delete file", detail, "DELETE", COL_REC_RED, [](lv_event_t *) {
+      deleteSelectedFile();
+      closeConfirmOverlay();
+      rebuildLibraryList();
+      refreshAll();
+    });
+  }, nullptr);
+}
+
+void buildFxPanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "PLAYBACK FX", COL_MUTED);
+  // UI scaffolding only -- no DSP exists anywhere in this project. Selecting a
+  // mode changes the highlighted card and nothing else, deliberately.
+  for (int row = 0; row < 2; row++) {
+    lv_obj_t *fxRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+    for (int col = 0; col < 3; col++) {
+      int index = row * 3 + col;
+      lv_obj_t *card = lv_obj_create(fxRow);
+      lv_obj_remove_style_all(card);
+      lv_obj_set_size(card, 90, 32);
+      lv_obj_set_style_radius(card, 10, 0);
+      lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+      styleChoiceCard(card, index == (int)audioPlaybackFx());
+      lv_obj_t *label = lv_label_create(card);
+      lv_label_set_text(label, audioFxName((PlaybackFx)index));
+      lv_obj_set_style_text_color(label, lv_color_hex(COL_CHARCOAL), 0);
+      lv_obj_set_style_text_font(label, &lv_font_montserrat_10, 0);
+      lv_obj_center(label);
+      fxCards[index] = card;
+      lv_obj_add_event_cb(card, [](lv_event_t *e) {
+        logNavTouch("AUDIO FX");
+        setPlaybackFx((PlaybackFx)(intptr_t)lv_event_get_user_data(e));
+        refreshAll();
+      }, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+    }
+  }
+}
+
+void buildDiagnosticsPanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "AUDIO DIAGNOSTICS", COL_MUTED);
+  // REAL values, not mocks -- these four already have honest sources, and the
+  // project's rule is never to display a false READY. Sample rate is a fixed
+  // architectural fact of the shared I2S bus.
+  struct DiagRow {
+    const char *name;
+    bool ready;
+  };
+  const DiagRow rows[] = {
+      {"MIC", isBodyMicReady()},
+      {"SPEAKER", isBodySpeakerReady()},
+      {"SD", isSDReady()},
+      {"BODY LINK", isBodyLinked()},
+  };
+  for (const DiagRow &entry : rows) {
+    lv_obj_t *row = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+    lv_obj_t *name = makeLabel(row, entry.name, COL_CHARCOAL);
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_12, 0);
+    lv_obj_t *value = makeLabel(row, entry.ready ? "READY" : "--", entry.ready ? COL_GREEN : COL_MUTED);
+    lv_obj_set_style_text_font(value, &lv_font_montserrat_12, 0);
+  }
+  lv_obj_t *rateRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  lv_obj_t *rateName = makeLabel(rateRow, "SAMPLE RATE", COL_CHARCOAL);
+  lv_obj_set_style_text_font(rateName, &lv_font_montserrat_12, 0);
+  lv_obj_t *rateValue = makeLabel(rateRow, "16 kHz", COL_MUTED);
+  lv_obj_set_style_text_font(rateValue, &lv_font_montserrat_12, 0);
+}
+
+// Drives the elapsed timer. Only touches widgets while the Audio screen is the
+// loaded screen, so it costs nothing on HOME/STATUS/DIAG.
+void audioTick(lv_timer_t *) {
+  if (!audioScreen || lv_screen_active() != audioScreen) return;
+  AudioTransport state = audioTransportState();
+  if (state != AudioTransport::RECORDING && state != AudioTransport::PLAYING) return;
+  // The Body's recorder auto-stops at its buffer ceiling; mirror that here so
+  // the mock cannot show a recording longer than the hardware could hold.
+  if (state == AudioTransport::RECORDING && audioElapsedSeconds(millis()) >= AUDIO_RECORD_MAX_SECONDS) {
+    recordStop(millis());
+  }
+  refreshAll();
+}
+}  // namespace audioui
+
+void buildAudioScreen() {
+  lv_obj_t *content = nullptr;
+  audioScreen = buildStageScreen(&content);
+  refreshLibrary();
+  audioui::buildHeaderPanel(content);
+  audioui::buildRecorderPanel(content);
+  audioui::buildLibraryPanel(content);
+  audioui::buildSelectedPanel(content);
+  audioui::buildFxPanel(content);
+  audioui::buildDiagnosticsPanel(content);
+  audioui::refreshAll();
+  addNavSelectionOverlay(audioScreen, 2);  // DIAG stays lit -- this is a DIAG sub-screen, not a 4th nav item
+  lv_timer_create(audioui::audioTick, 250, nullptr);
+}
+
+void showAudioScreen() {
+  Serial.println(F("[SCREEN] AUDIO"));
+  stopAnimations();  // same discipline as STATUS/DIAG -- no invisible SD frame activity behind other screens
+  audioui::closeConfirmOverlay();
+  audioui::refreshAll();
+  lv_screen_load(audioScreen);
+}
+
 void buildDiagScreen() {
   lv_obj_t *content = nullptr;
   diagScreen = buildStageScreen(&content);
@@ -1783,6 +2432,17 @@ void buildDiagScreen() {
   lv_obj_add_event_cb(slider, [](lv_event_t *e) {  // one serial line per settled value
     applyBrightnessPercent(lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(e))), true);
   }, LV_EVENT_RELEASED, nullptr);
+
+  // --- AUDIO / RECORDER entry, placed AFTER the complete Display section. ---
+  // Deliberately below the fold: DIAG opens exactly as it always did, and the
+  // user scrolls past the untouched Display controls to reach it. The Display
+  // section was NOT shrunk to bring this into view -- the scroll is intended.
+  // Uses makeNavCard() (not makePanel) so it reads as raised and tappable
+  // rather than as another flat informational panel.
+  makeNavCard(content, "AUDIO / RECORDER", "Record, library, playback FX.", [](lv_event_t *) {
+    logNavTouch("DIAG AUDIO");
+    showAudioScreen();
+  });
 
   addNavSelectionOverlay(diagScreen, 2);  // DIAG active
 }
@@ -2055,6 +2715,13 @@ void setup() {
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();
+  buildAudioScreen();  // DIAG sub-screen; built once here like the others
+  // Screens allocate from the system heap (LV_STDLIB_CLIB, see lv_conf.h), and
+  // the animation prefetch buffer is sized from whatever is left -- so the
+  // post-construction figure is the one that actually predicts animation
+  // quality. Kept permanent and concise, matching the [STAGE] line above.
+  Serial.printf("[SCREENS] built 4; heap %lu, largest %u\n", (unsigned long)esp_get_free_heap_size(),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   randomSeed(esp_random());  // headbang reps (5-10) + auto-cycle loop counts (2-10)
   applyTheme(1);             // DARK is the default boot theme (user-approved); Home's first frame is already dark
   lv_timer_create(autoCycleTick, 500, nullptr);  // approved idle auto-cycle inactivity watcher

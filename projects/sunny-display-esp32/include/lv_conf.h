@@ -22,11 +22,41 @@
 // Standard malloc/free -- simplest option for first bring-up on a module
 // with no PSRAM (520KB SRAM total, shared with the whole application).
 // Revisit only if LVGL's own allocations become a measured problem.
-#define LV_MEM_CUSTOM 1
-#define LV_MEM_CUSTOM_INCLUDE <stdlib.h>
-#define LV_MEM_CUSTOM_ALLOC   malloc
-#define LV_MEM_CUSTOM_FREE    free
-#define LV_MEM_CUSTOM_REALLOC realloc
+// NOTE: LV_MEM_CUSTOM_* below is LVGL **v8** syntax and this project builds
+// against **LVGL 9.5** (see platformio.ini), which ignores it completely.
+// The practical effect was invisible until a fourth screen was added: LVGL
+// silently fell back to its v9 default -- the BUILT-IN allocator with a fixed
+// LV_MEM_SIZE pool -- rather than the system malloc these lines intended. The
+// giveaway was esp_get_free_heap_size() reading *identical* before and after
+// building three whole screens; LVGL was never touching the system heap at all.
+// Once the pool filled, lv_label_create() returned NULL and lv_label_set_text()
+// asserted at boot (lv_label.c:133).
+//
+// The v9 settings are therefore stated explicitly below. The v8 lines are kept,
+// commented, purely as a marker so nobody "restores" them later.
+// #define LV_MEM_CUSTOM 1
+// #define LV_MEM_CUSTOM_INCLUDE <stdlib.h>
+// #define LV_MEM_CUSTOM_ALLOC   malloc
+// #define LV_MEM_CUSTOM_FREE    free
+// #define LV_MEM_CUSTOM_REALLOC realloc
+
+// v9 memory configuration (explicit, not defaulted).
+//
+// LV_STDLIB_CLIB is the v9 spelling of exactly what the commented-out v8 lines
+// above were asking for: LVGL allocating through the system malloc/free rather
+// than owning a private pool. Restoring that intent also REMOVES the 64KB
+// static pool v9 had silently imposed -- growing that pool instead was tried
+// and overflowed dram0_0_seg by 24,280 bytes, because it is carved out of the
+// same limited DRAM region that .bss already nearly fills. Going through the
+// heap gives LVGL a far larger and more flexible budget than any static pool
+// that could physically fit here.
+//
+// This also matches what the screen-construction code already assumes: the
+// stage frame buffer is deliberately claimed BEFORE the screens are built
+// ("...BEFORE screen construction fragments the large DRAM region", see
+// setup()), which only makes sense if building screens allocates from the
+// heap -- as it now genuinely does.
+#define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
 
 /*====================
    HAL SETTINGS

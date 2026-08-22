@@ -6,6 +6,7 @@
 #include "AudioVisualState.h"
 #include "AutoShowcase.h"
 #include "BenchAudio.h"
+#include "MicRecorder.h"
 #include "BootSequence.h"
 #include "Config.h"
 #include "Controls.h"
@@ -1330,7 +1331,22 @@ void loop() {
   // computed values for the (short, bounded) suspension window --
   // harmless, since rendering/overlays are also suspended (LEDs muted)
   // for the same window. See include/MotorPriorityMode.h.
-  if (!isAudioProcessingSuspended()) {
+  //
+  // MIC OWNERSHIP (see MicRecorder.h): i2s_read() is DESTRUCTIVE -- whatever
+  // one caller takes, the other never sees. updateAudioAnalyzer() and
+  // MicRecorder read the same RX stream, so if both ran they would silently
+  // split the samples between them: the recording would come out full of
+  // holes and shorter than wall-clock time, while Audio Reactive starved at
+  // the same moment, with neither side reporting an error. The pre-existing
+  // blocking 'recordtest' never hit this only because it monopolises loop()
+  // for its whole capture; a loop-serviced recorder has no such accidental
+  // protection. So exactly one owner reads the mic at a time -- the same
+  // resolution used for the console's single-Serial.read()-owner invariant,
+  // and for the same reason: establish one owner rather than narrow a race.
+  //
+  // Drained BEFORE the gate below so the recorder empties the RX ring first.
+  updateMicRecorder(now);  // non-blocking, bounded; no-op unless recording
+  if (!isAudioProcessingSuspended() && !isMicRecordingActive()) {
     updateAudioAnalyzer();  // I2S capture + AudioFeatures; otherwise runs every iteration regardless of mute/frame pacing
   }
   // Reads AudioAnalyzer's AudioFeatures (no second mic pipeline) -- placed

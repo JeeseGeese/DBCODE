@@ -220,6 +220,31 @@ constexpr uint8_t VISUAL_CUE_BRIGHTNESS_RAW = 115; // ~45%
 #define MIC_STUCK_WARN_MS 3000           // how long "stuck" must persist before warning
 #define MIC_SATURATION_THRESHOLD 8300000 // near max of the 24-bit signed sample range
 
+// --- Mic Record/Playback V1 ('record start/stop/play', see MicRecorder.h) ---
+// Longest operator-controlled capture. 30s x 16000Hz x 2 bytes = 960,000 bytes
+// of PSRAM, allocated once on first use and reused thereafter. The gain-scaled
+// scratch copy is allocated lazily -- only if a playback gain other than 1.0x
+// is ever requested -- so the common case costs one buffer, not two.
+constexpr uint32_t MIC_RECORD_MAX_SECONDS = 30;
+
+// How many i2s_read() calls updateMicRecorder() may make per loop() iteration.
+// The RX DMA ring is dma_buf_count(4) x dma_buf_len(256) = 1024 frames = 64ms
+// of audio at 16kHz, and each read drains 128 frames (int32_t[256] = 2 words
+// per frame). 8 reads therefore empties the ENTIRE ring in a single iteration,
+// so a backlog can never accumulate and overflow.
+//
+// This is deliberately bounded rather than a `while (data available)` drain:
+// an unbounded loop here would stall loop() and starve the once-per-loop
+// speaker feeder, which is exactly speaker root cause #1 (see SPEAKER.md).
+constexpr int MIC_RECORD_MAX_READS_PER_LOOP = 8;
+
+// Timeout for the FIRST read of each iteration only; subsequent drain reads
+// use 0 ticks. AudioAnalyzer.cpp documents that a pure 0-tick poll can race
+// the DMA buffer-ready signal, so a short bounded wait avoids under-reading at
+// capture start. Stays well under AudioAnalyzer's own 20ms, so this can never
+// stall loop() worse than the existing steady-state mic path already does.
+constexpr uint32_t MIC_RECORD_FIRST_READ_TIMEOUT_MS = 10;
+
 // ============================================================================
 // Audio: normalization / envelope tuning
 // ============================================================================

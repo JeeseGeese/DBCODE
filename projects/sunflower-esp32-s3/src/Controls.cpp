@@ -521,7 +521,8 @@ static void printHelp() {
   Serial.println(F("  micdiag on|off = throttled Mic Sensitivity calibration trace (rms/floorAdj/sens/norm, ~8Hz)"));
   Serial.println(F("  hardwaretest run = deep LED/mic hardware test (~25s, blocking) -- service tool, no longer auto-run at boot"));
   Serial.println(F("  micretest run    = deep 5-phase mic retest (~30s, blocking) -- service tool, no longer auto-run at boot"));
-  Serial.println(F("  recordtest       = TEMPORARY: record ~5s raw mic PCM into PSRAM (blocking)"));
+  Serial.println(F("  record start|stop|play [gain]|status = record mic PCM into PSRAM, then play it back"));
+  Serial.println(F("  recordtest       = legacy: record ~5s raw mic PCM into PSRAM (blocking, superseded by 'record start')"));
   Serial.println(F("  playrecording [gain] = TEMPORARY: play the last 'recordtest' capture, scaled by gain (default 1.0x)"));
   Serial.println(F("  motion [next|off|idle|audio|status|demo] = expressive motion (dev branch, see README)"));
   Serial.println(F("  behavior/beh [next|manual|idle|curious|listening|pondering|excited|sleeping|status|demo]"));
@@ -1177,10 +1178,42 @@ static void dispatchCommand(const char *cmd) {
     if (strcasecmp(arg, "run") == 0) runMicRetest();
     else Serial.printf("[CMD] Unknown 'micretest' subcommand '%s' -- try: run\n", arg);
   }
-  // TEMPORARY mic record->playback diagnostic (MicRecorder.h) -- proves real
-  // human speech capture/reproduction before any DIAG UI or Raspberry Pi
-  // work. Bare commands, no subcommands, same "explicit only, never
-  // automatic" discipline as hardwaretest/micretest above.
+  // Mic Record/Playback V1 (MicRecorder.h) -- operator-controlled capture into
+  // PSRAM and playback through the existing validated speaker path. Same
+  // "explicit only, never automatic" discipline as hardwaretest/micretest.
+  //
+  // The word-boundary test matters here: "record" is a strict prefix of
+  // "recordtest", so a bare strncasecmp(cmd, "record", 6) would swallow the
+  // legacy command too. Requiring cmd[6] to be end-of-string or a space keeps
+  // the two dispatchable independently regardless of clause order -- the same
+  // pattern 'speaker wav' already uses.
+  else if (strncasecmp(cmd, "record", 6) == 0 && (cmd[6] == '\0' || cmd[6] == ' ')) {
+    const char *arg = cmd + 6;
+    while (*arg == ' ') arg++;
+    if (strcasecmp(arg, "start") == 0) {
+      startMicRecording();
+    } else if (strcasecmp(arg, "stop") == 0) {
+      stopMicRecording();
+    } else if (strncasecmp(arg, "play", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
+      const char *gainArg = arg + 4;
+      while (*gainArg == ' ') gainArg++;
+      if (*gainArg == '\0') {
+        startMicRecordPlayback(1.0f);
+      } else {
+        char *endPtr = nullptr;
+        float parsed = strtof(gainArg, &endPtr);
+        if (endPtr != gainArg && *endPtr == '\0' && parsed > 0.0f) startMicRecordPlayback(parsed);
+        else Serial.printf("[CMD] Unknown 'record play' gain '%s' -- try: (none)|<positive number>\n", gainArg);
+      }
+    } else if (strcasecmp(arg, "status") == 0 || *arg == '\0') {
+      printMicRecorderStatus();
+    } else {
+      Serial.printf("[CMD] Unknown 'record' subcommand '%s' -- try: start|stop|play [gain]|status\n", arg);
+    }
+  }
+  // Legacy blocking capture, superseded by 'record start'/'record stop' but
+  // retained during bring-up so a suspect non-blocking capture can be A/B'd
+  // against a known-good blocking one. Shares the same buffer and playback path.
   else if (strcasecmp(cmd, "recordtest") == 0) {
     startMicRecordTest();
   }

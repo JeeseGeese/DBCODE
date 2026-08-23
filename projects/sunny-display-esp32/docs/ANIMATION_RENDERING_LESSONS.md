@@ -345,6 +345,11 @@ of a checkpointed stable baseline.
 
 ## 12. Sunny Display Rendering Rules
 
+> **Rule 1 was later vindicated a second time.** The Wi-Fi/OTA investigation
+> (2026-08-23) failed three times on contiguous internal RAM, never on total
+> heap and never on Flash. See [`OTA_WORKFLOW.md`](OTA_WORKFLOW.md) — including
+> the non-overlapping-lifetime buffer-sharing lesson.
+
 **Rule 1 — Protect contiguous memory.** Never judge memory safety by total free
 heap. Always consider free heap **and** largest contiguous block **and** minimum
 free heap for memory-sensitive rendering changes.

@@ -1,8 +1,82 @@
 # Sunny Display — Local Secrets & OTA Workflow
 
-> Status: **secrets convention established. OTA not yet implemented.**
-> The upload-command sections are filled in when OTA lands, after the
-> dual-OTA partition migration.
+> ## STATUS: Wi-Fi / ArduinoOTA is **DEFERRED** (2026-08-23)
+>
+> **Reason: contiguous internal RAM pressure — NOT Flash capacity.**
+> Flash was solved by the dual-OTA partition migration and that layout remains
+> valid and useful. The blocker is DRAM. USB flashing remains the current
+> known-good update method (~23 s, four hash-verified images).
+>
+> The preferred future direction is a **Raspberry Pi / external UART flashing
+> bridge**, recorded here as deferred architecture only — not implemented.
+
+## Why OTA was deferred — measured, not assumed
+
+Three experiments, each ending on the same wall: **largest contiguous free
+block**, the metric the Rage incident already taught us to respect (see
+[`ANIMATION_RENDERING_LESSONS.md`](ANIMATION_RENDERING_LESSONS.md) Rule 1).
+
+| experiment | outcome |
+|---|---|
+| always-on Wi-Fi, init before animation buffers | boot loop — LVGL OOM during screen construction |
+| Wi-Fi compiled, radio never initialised | display buffer allocation **FAILED** |
+| shared stage/display buffer + dormant Wi-Fi | booted, but largest block fell to **820 B** and animations degraded |
+
+Key measured costs:
+
+    compiling WiFi+ArduinoOTA (static .bss/.data)   +27,348 B
+    WiFi.mode(WIFI_STA) alone (driver init)         ~49,024 B heap
+    ArduinoOTA.begin() + mDNS                        ~5,000 B heap
+                                                    ──────────
+    always-on total                                 ~76,000 B
+
+**Merely compiling networking is already fatal.** It drops the post-screen
+largest block from 69,620 B to 42,996 B, below the 52,224 B display buffer —
+so `hbBufDisplay` could not be allocated at all and every animation fell back
+to the static sprite. The radio was never even switched on.
+
+Always-on arithmetic, for the record:
+
+    screens 78,520 + Wi-Fi 49,024 + display 52,224 + minimal prefetch 20,000
+      = 199,768 B required
+      vs 178,900 B available after SD
+      short by ~20,900 B  -- even with the stage buffer deleted entirely
+
+## The shared stage/display buffer — technically valid, still insufficient
+
+The startup stage (47,756 B payload) and the animation display buffer
+(52,224 B) have strictly non-overlapping lifetimes, so one allocation can
+serve both. That was implemented with a clean single-owner handoff and it
+**worked**: display buffer preserved, stage animation identical (51 states,
+2 skipped, load avg 51 ms), zero faults.
+
+It still failed the gate:
+
+    prefetch      45,044 -> 32,756 B
+    runtime free heap    ~17,200 -> 6,008 B
+    runtime largest block  7,412 -> 820 B      (9x worse; below LVGL's ~2.5 KB
+                                                transform scratch)
+    RAIL   p50 72 -> 136 ms, mean 73.9 -> 123.7 ms   (a validated-smooth control)
+    HB     p50 110 -> 195 ms, sdev 58.9 -> 142.6 ms
+    syncReads 9 -> 51
+
+Degrading a physically-validated control animation fails acceptance regardless
+of the memory number. Rolled back.
+
+> **General lesson (do not over-generalise):** large buffers whose lifetimes do
+> not overlap should share storage rather than being allocated independently,
+> *especially when contiguous internal RAM is the binding resource*. Ownership
+> must stay explicit and single — one allocation, one owner, one free path.
+> This is not licence for arbitrary buffer aliasing.
+
+## What remains valid
+
+- the dual-OTA partition layout (`app0`/`app1`, 2,031,616 B each) — keep it
+- the secrets convention below — keep it
+- `SUNNY_ENABLE_OTA 0` with the OTA code retained behind the flag, so the work
+  is recoverable if the memory picture ever changes
+
+---
 
 > **Security policy:** see [`SECURITY_SECRETS.md`](SECURITY_SECRETS.md) — Sunny's
 > implementation of the global NETWORKED CODE SECURITY RULE in

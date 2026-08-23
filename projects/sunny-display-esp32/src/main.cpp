@@ -17,6 +17,27 @@
 #include "AudioUiState.h"    // DIAG -> AUDIO LAB screen state; pure logic, no LVGL/UART (see its header)
 
 // ---------------------------------------------------------------------------
+// Wi-Fi + ArduinoOTA -- a DEVELOPMENT CONVENIENCE, never a boot dependency.
+// Sunny must boot, animate, mount SD and drive the Body with no network at all.
+// Credentials live ONLY in the gitignored include/secrets.h; there are
+// deliberately NO fallbacks, so an OTA build without it fails loudly here
+// rather than silently joining some default network.
+// See docs/OTA_WORKFLOW.md and docs/SECURITY_SECRETS.md.
+#define SUNNY_ENABLE_OTA 0   // gate failed: +27,276B static RAM breaks the 52,224B display buffer
+#if SUNNY_ENABLE_OTA
+  #if __has_include("secrets.h")
+    #include "secrets.h"
+  #else
+    #error "OTA-enabled build requires include/secrets.h -- copy include/secrets.h.example to include/secrets.h and fill in your local values (see docs/OTA_WORKFLOW.md). No fallback credentials exist by design."
+  #endif
+  #if !defined(SUNNY_WIFI_SSID) || !defined(SUNNY_WIFI_PASSWORD)
+    #error "include/secrets.h must define both SUNNY_WIFI_SSID and SUNNY_WIFI_PASSWORD."
+  #endif
+  #include <WiFi.h>
+  #include <ArduinoOTA.h>
+#endif
+
+// ---------------------------------------------------------------------------
 // TEMPORARY — V1.2.3 three-screen UI (2026-08-16, uncommitted).
 // HOME: the physically-approved fullscreen Sunny image (SunnyUI commit
 // ed279a7), byte-identical to the validated navigation build. STATUS and
@@ -302,6 +323,88 @@ void stopAnimations() {
   lv_image_set_src(sunnySprite, &sunny_idle_sprite);  // static fallback pose
   lv_obj_set_pos(sunnySprite, SUNNY_SPRITE_X, SUNNY_SPRITE_Y);
 }
+
+// ---------------------------------------------------------------------------
+// Wi-Fi / OTA service. Deliberately tiny: no UI, no captive portal, no mDNS
+// browsing beyond what ArduinoOTA needs. Nothing here may block loop().
+#if SUNNY_ENABLE_OTA
+constexpr char SUNNY_OTA_HOSTNAME[] = "sunny-display";
+bool otaServiceUp = false;
+bool otaInProgress = false;
+uint32_t wifiNextAttemptMs = 0;
+int wifiAttempts = 0;
+
+// Free heap AND largest contiguous block. After the Rage incident we never
+// judge memory safety by total free heap alone -- MALLOC_CAP_DEFAULT is the
+// pool malloc()/lv_malloc() actually draw from.
+void heapMark(const char *tag) {
+  Serial.printf("[MEM] %-30s free=%lu largest=%lu\n", tag,
+                (unsigned long)esp_get_free_heap_size(),
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+}
+
+// OTA-ON-DEMAND. Measured: always-on Wi-Fi cannot coexist with the validated
+// animation budget -- screens 78,520 + Wi-Fi ~49,024 + display 52,224 + minimal
+// prefetch 20,000 = 199,768 B against 178,900 B available after SD. Short by
+// ~21 KB even with the stage buffer removed and prefetch at its floor.
+// So NORMAL MODE never touches the radio; OTA MODE releases the 97,268 B of
+// animation buffers FIRST and only then brings Wi-Fi up.
+void beginSunnyNetwork() {
+  // Deliberately empty at boot. No WiFi.mode(), no WiFi.begin(), no
+  // ArduinoOTA.begin(). NOTE: WiFi.mode(WIFI_STA) alone costs ~49,024 B --
+  // merely "not associating" is NOT dormancy.
+}
+
+void startOtaService() {
+  ArduinoOTA.setHostname(SUNNY_OTA_HOSTNAME);
+  ArduinoOTA.onStart([]() {
+    otaInProgress = true;
+    // Stop LVGL animation work and SD frame streaming before the flash write.
+    stopAnimations();
+    Serial.println(F("[OTA] update starting -- animations halted"));
+  });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+    static int lastPct = -1;
+    int pct = total ? (int)((done * 100UL) / total) : 0;
+    if (pct / 20 != lastPct / 20) { lastPct = pct; Serial.printf("[OTA] %d%%\n", pct); }
+  });
+  ArduinoOTA.onEnd([]() { Serial.println(F("[OTA] complete -- rebooting into the updated slot")); });
+  ArduinoOTA.onError([](ota_error_t e) {
+    otaInProgress = false;
+    Serial.printf("[OTA] ERROR %u -- device stays on the current firmware\n", (unsigned)e);
+  });
+  ArduinoOTA.begin();
+  otaServiceUp = true;
+  // SSID is intentionally NOT logged; the password never is, anywhere.
+  Serial.printf("[NET] connected ip=%s host=%s.local -- OTA ready\n",
+                WiFi.localIP().toString().c_str(), SUNNY_OTA_HOSTNAME);
+  heapMark("after WiFi connected + OTA");
+}
+
+bool otaModeActive = false;
+
+// Only ever runs while OTA MODE is active. In NORMAL MODE this is a single
+// bool test per loop() -- no radio, no mDNS, no allocation.
+void updateSunnyNetwork(uint32_t now) {
+  if (!otaModeActive) return;
+  if (otaServiceUp) { ArduinoOTA.handle(); return; }
+  if (WiFi.status() == WL_CONNECTED) { startOtaService(); return; }
+  if ((int32_t)(now - wifiNextAttemptMs) < 0) return;  // conservative backoff; never blocks
+  wifiAttempts++;
+  wifiNextAttemptMs = now + 15000UL;
+  Serial.printf("[NET] not connected (attempt %d) -- retrying\n", wifiAttempts);
+  WiFi.disconnect();
+  WiFi.begin(SUNNY_WIFI_SSID, SUNNY_WIFI_PASSWORD);
+}
+#else
+void heapMark(const char *tag) {
+  Serial.printf("[MEM] %-30s free=%lu largest=%lu\n", tag,
+                (unsigned long)esp_get_free_heap_size(),
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+}
+inline void beginSunnyNetwork() {}
+inline void updateSunnyNetwork(uint32_t) {}
+#endif
 
 void startIdleAnimation() {
   stopAnimations();
@@ -1034,6 +1137,7 @@ void ensureAnimationBuffers() {  // called once the stage buffer is freed
     if (hbPrefetchCap > 46 * 1024) hbPrefetchCap = 46 * 1024;
     hbBufPrefetch = hbPrefetchCap ? static_cast<uint8_t *>(malloc(hbPrefetchCap)) : nullptr;
   }
+  heapMark("after animation buffers");
   Serial.printf("[ANIM] frame buffers: display %s (%uB), prefetch %s (%uB), largest frame %uB -> %s, heap %lu\n",
                 hbBufDisplay ? "OK" : "FAILED", (unsigned)HB_BUF_DISPLAY_SIZE,
                 hbBufPrefetch ? "OK" : "none", (unsigned)hbPrefetchCap,
@@ -3213,6 +3317,73 @@ void showLoadingScreen() {
 // (ESP32-S3) UART/power/ground to this board yet -- see
 // docs/DISPLAY_HARDWARE.md's "Standalone-first safety rule".
 
+// ---------------------------------------------------------------------------
+// OTA MODE transition. Releases the animation buffers BEFORE the radio comes
+// up, so Sunny never has to hold full animation memory and the Wi-Fi stack at
+// the same time. Ownership matters here: the core-0 prefetch task and LVGL
+// both reference these buffers, so both must be quiesced before free().
+#if SUNNY_ENABLE_OTA
+bool releaseAnimationBuffers() {
+  heapMark("OTA: before stopping animations");
+  // 1. no further frames can be scheduled, and the auto-cycle stops nagging
+  manualAnimHold = true;
+  autoPhase = AutoPhase::SWAY;
+  // stopAnimations() deletes animTimer, clears transforms and repoints the
+  // sprite at the FLASH-resident idle sprite -- so hbFrameDsc/hbBufDisplay is
+  // no longer referenced by LVGL at all.
+  stopAnimations();
+  lv_refr_now(nullptr);  // flush any pending redraw that still reads the old buffer
+  heapMark("OTA: animations stopped");
+
+  // 2. quiesce the core-0 SD prefetch task. Bumping the generation invalidates
+  // any in-flight result; then wait for the task to finish whatever read it is
+  // already inside before deleting it. Deleting a task mid-SD-read would leak
+  // the FAT lock and corrupt the card.
+  prefetchGen++;
+  uint32_t t0 = millis();
+  while (!prefetchReady && (millis() - t0) < 3000) delay(5);
+  if (!prefetchReady) { Serial.println(F("[OTA] ABORT: prefetch task did not quiesce")); return false; }
+  if (sdPrefetchTaskHandle) { vTaskDelete(sdPrefetchTaskHandle); sdPrefetchTaskHandle = nullptr; }
+
+  // 3. nothing can reach them now
+  if (hbBufDisplay) { free(hbBufDisplay); hbBufDisplay = nullptr; }
+  heapMark("OTA: display buffer released");
+  if (hbBufPrefetch) { free(hbBufPrefetch); hbBufPrefetch = nullptr; hbPrefetchCap = 0; }
+  heapMark("OTA: prefetch buffer released");
+  return true;
+}
+
+void enterOtaMode() {
+  if (otaModeActive) { Serial.println(F("[OTA] already active")); return; }
+  Serial.println(F("[OTA] entering OTA MODE -- animations will stop"));
+  if (!releaseAnimationBuffers()) {
+    Serial.println(F("[OTA] could not release animation memory -- staying in NORMAL MODE"));
+    return;
+  }
+  otaModeActive = true;
+  heapMark("OTA: before WiFi init");
+  WiFi.persistent(false);   // never copy credentials into NVS flash
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(SUNNY_OTA_HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  heapMark("OTA: after WiFi.mode");
+  WiFi.begin(SUNNY_WIFI_SSID, SUNNY_WIFI_PASSWORD);  // non-blocking
+  wifiNextAttemptMs = millis() + 15000;
+  heapMark("OTA: after WiFi.begin");
+  Serial.println(F("[OTA] Wi-Fi starting; waiting for association"));
+}
+
+// Cancel path. Restoring buffers in place is possible but fragile; a controlled
+// restart back into NORMAL MODE is simpler and provably returns the validated
+// 52,224 / 45,044 configuration. Reliability over cleverness.
+void exitOtaMode() {
+  Serial.println(F("[OTA] leaving OTA MODE -- controlled restart into NORMAL MODE"));
+  Serial.flush();
+  delay(120);
+  esp_restart();
+}
+#endif
+
 void setup() {
   Serial.setRxBufferSize(8192);  // absorb SD write stalls during SFX serial file transfers
   Serial.begin(115200);
@@ -3239,6 +3410,14 @@ void setup() {
     runSDValidation();
   }
   Serial.printf("[SYSTEM] free heap after SD: %u bytes\n", (unsigned)esp_get_free_heap_size());
+  heapMark("after SD");
+
+  // Wi-Fi claims its long-lived heap HERE -- after the SD/FAT driver has taken
+  // its working memory, but BEFORE the stage buffer and the LVGL screens, and
+  // well before ensureAnimationBuffers() sizes the prefetch buffer from
+  // heap_caps_get_largest_free_block(). That existing dynamic sizing is what
+  // absorbs the Wi-Fi stack: nothing is hardcoded smaller.
+  beginSunnyNetwork();
 
   // Claim the stage frame buffer AFTER the SD/FAT driver has taken its
   // working memory (claiming first starves esp_vfs_fat_register) but
@@ -3268,6 +3447,7 @@ void setup() {
   // the animation prefetch buffer is sized from whatever is left -- so the
   // post-construction figure is the one that actually predicts animation
   // quality. Kept permanent and concise, matching the [STAGE] line above.
+  heapMark("after 4 LVGL screens");
   Serial.printf("[SCREENS] built 4; heap %lu, largest %u\n", (unsigned long)esp_get_free_heap_size(),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   jitReset();                // jitMin[] must start at UINT32_MAX, not the zero-init default
@@ -3294,6 +3474,7 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  updateSunnyNetwork(now);  // Wi-Fi retry + ArduinoOTA.handle(); outside animTick/LVGL render
   updateDisplayManager(now);
   updateActiveScreen();
   updateLinkManager(now);
@@ -3326,6 +3507,10 @@ void loop() {
         swayStartMs = millis() - AUTO_IDLE_SWAY_MS - 1;
         Serial.println(F("[AUTO] dev fast-forward: sway timer expired"));
       }
+#if SUNNY_ENABLE_OTA
+      else if (line == "SFX OTA") enterOtaMode();
+      else if (line == "SFX OTA EXIT") exitOtaMode();
+#endif
       else if (line == "SFX JITTER") jitReport();
       else if (line == "SFX JRESET") { jitReset(); statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = statSyncFallback = 0; animHeapMin = 0xFFFFFFFF; Serial.println(F("[JIT] reset")); }
       else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu largest %lu minEver %lu\n",

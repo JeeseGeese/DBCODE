@@ -82,6 +82,15 @@ protocol) -> verify destination size/hash -> implement SD enumeration in
 the library PLAY controls to it -> physically validate. Items 3 and 4 are
 feature work.
 
+**Wi-Fi / ArduinoOTA — DEFERRED** (2026-08-23), on measured evidence: not Flash
+capacity (solved by the dual-OTA partitions) but **contiguous internal RAM**.
+Compiling networking alone costs ~27,348 B static and drops the post-screen
+largest block from 69,620 B to 42,996 B — below the 52,224 B display buffer.
+`SUNNY_ENABLE_OTA 0`; the code is retained behind the flag. USB flashing remains
+the known-good update path; a Raspberry Pi / UART flashing bridge is the
+preferred future direction. Full analysis in
+[`docs/OTA_WORKFLOW.md`](docs/OTA_WORKFLOW.md).
+
 **Headbang frame pacing** — known pre-existing performance debt, unchanged by
 the dual-OTA migration (identical p50/p95/p99 before and after). Cause is the
 serialized render-then-prefetch pipeline; see

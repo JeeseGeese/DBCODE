@@ -24,6 +24,12 @@ char ledMode[16] = "";
 bool ledModeIsKnown = false;
 uint8_t bodyBrightness = 0;
 bool bodyBrightnessIsKnown = false;
+uint8_t speakerVolume = 0;         // last CONFIRMED speaker volume from the Body
+bool speakerVolumeIsKnown = false;
+String recordState = "";           // last CONFIRMED recorder state from the Body
+bool recordStateIsKnown = false;   // never report a state we were not told
+uint32_t recordSeconds = 0;        // Body's real captured length, not a local clock
+bool recordRefused = false;        // one-shot: set on ERR RECORD, cleared when read
 bool audioLedOn = false;
 bool audioLedIsKnown = false;
 bool audioMotorOn = false;
@@ -260,6 +266,36 @@ bool handleLinkLine(const String &line) {
     markLinked();
     return true;
   }
+  if (line.startsWith("STATE SPEAKER_VOLUME ")) {
+    speakerVolume = (uint8_t)line.substring(21).toInt();
+    speakerVolumeIsKnown = true;
+    Serial.printf("[LINK] RX STATE SPEAKER_VOLUME %u\n", (unsigned)speakerVolume);
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("STATE RECORD_SECS ")) {
+    recordSeconds = (uint32_t)line.substring(18).toInt();
+    Serial.printf("[LINK] RX STATE RECORD_SECS %lu\n", (unsigned long)recordSeconds);
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("STATE RECORD ")) {
+    recordState = line.substring(13);
+    recordState.trim();
+    recordStateIsKnown = true;
+    Serial.printf("[LINK] RX STATE RECORD %s\n", recordState.c_str());
+    markLinked();
+    return true;
+  }
+  if (line.startsWith("ERR RECORD")) {
+    // One-shot edge only. The Body always follows a refusal with the TRUE
+    // state, so this exists purely to let the UI say "that was refused" --
+    // never to infer what the recorder is actually doing.
+    recordRefused = true;
+    Serial.printf("[LINK] RX %s\n", line.c_str());
+    markLinked();
+    return true;
+  }
   if (line == "STATE AUDIO_LED ON" || line == "STATE AUDIO_LED OFF") {
     audioLedOn = line.endsWith("ON");
     audioLedIsKnown = true;
@@ -395,3 +431,27 @@ bool isBodyBootComplete() { return bodyBootIsComplete; }
 bool bodyBootCompleteKnown() { return bodyBootCompleteIsKnown; }
 
 const char *lastBodyStatus() { return lastStatus; }
+
+void sendRecordCommand(const char *action) {
+  Serial.printf("RECORD %s\n", action);  // Serial IS the link on this board (P2 = UART0)
+  Serial.printf("[LINK] TX RECORD %s\n", action);
+}
+
+const char *bodyRecordState() { return recordState.c_str(); }
+bool bodyRecordStateKnown() { return recordStateIsKnown; }
+uint32_t bodyRecordSeconds() { return recordSeconds; }
+
+bool consumeRecordRefused() {
+  bool was = recordRefused;
+  recordRefused = false;
+  return was;
+}
+
+void sendSpeakerVolumeCommand(uint8_t percent) {
+  if (percent > 100) percent = 100;
+  Serial.printf("SPEAKER_VOLUME %u\n", (unsigned)percent);  // Serial IS the link on this board (P2 = UART0)
+  Serial.printf("[LINK] TX SPEAKER_VOLUME %u\n", (unsigned)percent);
+}
+
+uint8_t bodySpeakerVolume() { return speakerVolume; }
+bool bodySpeakerVolumeKnown() { return speakerVolumeIsKnown; }

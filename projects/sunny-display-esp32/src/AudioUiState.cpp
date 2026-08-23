@@ -20,6 +20,10 @@ uint32_t transportStartMs = 0;
 uint32_t lastRecordedSeconds = 0;
 bool haveRecording = false;
 bool loopEnabled = false;
+// Set once the Body starts reporting real recorder state; from then on the
+// elapsed figure comes from the Body's actual sample count, not a local clock.
+bool bodyBacked = false;
+uint32_t bodySeconds = 0;
 PlaybackFx currentFx = PlaybackFx::NORMAL;
 
 int categoryIndex(AudioCategory c) { return c == AudioCategory::SONGS ? 0 : 1; }
@@ -49,15 +53,21 @@ void clampSelection(AudioCategory c) {
 void refreshLibrary() {
   songCount = 0;
   recordingCount = 0;
-  // MOCK FIXTURES. These stand in for /sunny/audio/songs/ and
-  // /sunny/audio/recordings/ on the microSD. When SD enumeration is wired up,
-  // only this function changes.
-  addEntry(AudioCategory::SONGS, "Deep_Cut_001.wav", 4 * 60 + 32);
-  addEntry(AudioCategory::SONGS, "Sunny_OG.wav", 3 * 60 + 48);
-  addEntry(AudioCategory::SONGS, "Wook_Remix.wav", 6 * 60 + 11);
-  addEntry(AudioCategory::RECORDINGS, "REC_003.wav", 42);
-  addEntry(AudioCategory::RECORDINGS, "REC_002.wav", 2 * 60 + 16);
-  addEntry(AudioCategory::RECORDINGS, "REC_001.wav", 18);
+  // Deliberately EMPTY until the microSD Audio Library backend exists.
+  //
+  // This previously installed mock rows (Deep_Cut_001.wav and friends). They
+  // were removed because they were dishonest on real hardware: they looked
+  // exactly like playable files, but selecting one and pressing PLAY could
+  // never play it -- no such file exists anywhere in the system. A row that
+  // cannot do what it appears to do is worse than an empty list.
+  //
+  // The category scaffolding stays because it is about to be real. When SD
+  // enumeration lands, ONLY this function changes -- it is the single seam
+  // between the UI and where files actually come from.
+  //
+  // Note the current PSRAM recording deliberately gets no row either: the Body
+  // does not name it, and inventing a filename here would be the same lie in
+  // smaller form. It is reachable through the real RECORD/STOP/PLAY transport.
   clampSelection(AudioCategory::SONGS);
   clampSelection(AudioCategory::RECORDINGS);
 }
@@ -109,6 +119,18 @@ void stopPlayback() {
   transport = AudioTransport::STOPPED;
 }
 
+void applyBodyTransport(AudioTransport state, uint32_t seconds) {
+  transport = state;
+  bodySeconds = seconds;
+  bodyBacked = true;
+  // The Body reporting a non-zero capture is the only thing that makes a
+  // recording playable here -- we never assume one exists.
+  if (state == AudioTransport::STOPPED || state == AudioTransport::PLAYING) haveRecording = seconds > 0;
+  if (state == AudioTransport::READY) haveRecording = false;
+}
+
+bool audioTransportKnown() { return bodyBacked; }
+
 AudioTransport audioTransportState() { return transport; }
 
 const char *audioTransportName() {
@@ -121,6 +143,10 @@ const char *audioTransportName() {
 }
 
 uint32_t audioElapsedSeconds(uint32_t nowMs) {
+  // Prefer the Body's real captured length over any locally derived timing --
+  // it is measured from actual samples, so it cannot drift from what was
+  // recorded.
+  if (bodyBacked) return bodySeconds;
   if (transport == AudioTransport::RECORDING) {
     uint32_t elapsed = (nowMs - transportStartMs) / 1000;
     // Clamped rather than free-running: the Body's validated recorder holds

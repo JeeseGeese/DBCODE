@@ -1,5 +1,12 @@
 # Sunny Display — UI Components & LVGL Engineering Rules
 
+> **See also:** [`ANIMATION_RENDERING_LESSONS.md`](ANIMATION_RENDERING_LESSONS.md)
+> — the Rage hard-freeze incident and the Sunny Display Rendering Rules.
+> `[RULE]` items here cover LVGL *layout/interaction*; that document covers
+> LVGL *rendering cost and memory*. Runtime rotation/scale is effectively
+> banned without measurement — see its Rule 2.
+
+
 Living document for the touchscreen's **shared UI vocabulary** and the LVGL
 behaviours that have physically bitten this project. The builders themselves
 live in `src/main.cpp` alongside the screens; this file explains *which* to
@@ -200,6 +207,85 @@ LVGL a far larger, more flexible budget.
 > runtime measurement (here, heap that failed to move).
 
 ---
+
+## 3b. [RULE] Not every large asset belongs on microSD — redraw participation decides
+
+**Physically tested and REJECTED, 2026-08-21.** `sunny_home_bg_image` (320x240
+RGB565, 153,600 bytes — the largest single symbol in the firmware) was migrated
+to microSD and streamed by LVGL's bin decoder. It was reverted after physical
+validation.
+
+The Flash and RAM numbers were excellent. The *rendering* was not:
+
+| Theme | Result |
+|---|---|
+| DARK | animation smooth |
+| PARTY | animation smooth |
+| **LIGHT** (SD-streamed background visible) | **very slow/choppy, white redraw artifacts** |
+
+Measured cost was genuinely as designed — Flash 1,241,917 → 1,088,437
+(−153,480), heap unchanged within ~130 bytes, largest free block identical,
+animation prefetch still 43KB. The image really was streamed and really was
+never resident. **The implementation worked; the approach was wrong.**
+
+### Outcome: LIGHT was RETIRED, not relocated
+
+Rather than keep a 153,600-byte bitmap in Flash for a theme that was rarely
+visible, the LIGHT theme itself was removed and replaced by **FADE**, a
+procedural background generated entirely by LVGL (see `fadeTick()` /
+`applyTheme()` in main.cpp). Themes are now **FADE / DARK / PARTY**.
+
+FADE costs a few hundred bytes of code -- no image, no SD asset, no pixel
+buffer. Its design is dominated by the same lesson: because changing a screen's
+background colour invalidates the whole 320x240 area, it updates at a
+deliberately conservative **250ms** and gets its smoothness from MANY SMALL
+STEPS (28 interpolated steps per 7s segment, 49s cycle) rather than from a fast
+tick. The timer is created once and paused/resumed, so it is completely dormant
+in DARK/PARTY and repeated theme switching cannot leak timers or leave a stale
+callback painting over the theme just chosen.
+
+Measured: Flash 1,241,917 -> 1,088,773, **153,144 bytes recovered**.
+
+> **[RULE]** When a large asset exists only to serve one optional theme, ask
+> whether the THEME is worth the Flash -- not merely where to store the asset.
+> Retiring LIGHT recovered ~153KB that neither SD streaming nor compression
+> could have.
+
+### The distinguishing property is HOW OFTEN the asset is re-read
+
+```
+GOOD -- bounded frame streaming into a reused buffer
+    Animation frames: read ONCE into stageBuf/hbBufDisplay, displayed, replaced.
+    One SD read per frame, into memory the renderer then treats as ordinary RAM.
+    This is Sunny's proven SD-first pattern and it works well.
+
+PROBLEMATIC -- a persistent full-screen image inside the composition
+    The HOME background is not read once and cached; it is a source the
+    renderer re-samples during composition, on every redraw, for as long as it
+    is on screen. Backing that with file I/O puts the SD card inside the render
+    loop, and on this hardware the frame rate collapses.
+```
+
+**Do NOT generalise this to "SD images are bad."** The animation system disproves
+that daily. The rule is narrower and about access pattern:
+
+> **[RULE]** Before moving an asset to microSD to save Flash, ask whether it is
+> read ONCE into a buffer, or RE-SAMPLED during redraw. Bounded, reused-buffer
+> streaming is safe. A persistent, always-visible, full-screen source that
+> participates in composition is not — it belongs in Flash.
+>
+> Judge this on hardware. The Flash/RAM figures for the rejected version were
+> all favourable; only the physical frame rate revealed the problem.
+
+`sunny_header_image` (140,160 B) is in the **same problematic class** — it is
+drawn on every root screen — and was deliberately never migrated.
+
+**Consequence for capacity planning:** asset migration is largely exhausted as a
+Flash-recovery strategy for this project. The remaining large images
+(`sunny_header_image`, `sunny_idle_sprite`, `sunny_loading_logo`) are all
+redraw-participating or boot-critical. The structurally clean route to headroom
+is the **partition table** — the unused 1,441,792-byte SPIFFS partition — which
+costs no RAM and no frame rate. See §1.
 
 ## 4. Screen construction budget
 

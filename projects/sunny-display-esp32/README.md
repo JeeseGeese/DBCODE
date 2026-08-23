@@ -13,6 +13,36 @@ resistive touch, LCDWIKI model E32R28T). No PSRAM, 4MB flash.
 
 ## Status
 
+**Current: full three-screen UI (HOME / STATUS / DIAG) running on real
+hardware, integrated with the Sunny body controller over the P2 UART
+link.** LED modes, brightness, Audio Reactive/Motor, mic sensitivity and
+level, hardware readiness, and an event-driven Loading screen are all live
+and Body-authoritative. Canonical records:
+
+- [`docs/DISPLAY_BODY_LINK.md`](docs/DISPLAY_BODY_LINK.md) — wiring,
+  protocol, timing (**read this before touching the link or the harness**)
+- [`docs/DISPLAY_HARDWARE.md`](docs/DISPLAY_HARDWARE.md) — pins, drivers,
+  memory budget, architecture
+- [`docs/V1.2.5_TOUCHSCREEN_VALIDATION.md`](docs/V1.2.5_TOUCHSCREEN_VALIDATION.md)
+  — the animation/stage-power-on milestone record
+- [`docs/SECURITY_SECRETS.md`](docs/SECURITY_SECRETS.md) — **secrets handling.**
+  Real credentials live in gitignored `include/secrets.h`; only
+  `include/secrets.h.example` is committed. Sunny's implementation of the
+  global NETWORKED CODE SECURITY RULE
+- [`docs/OTA_WORKFLOW.md`](docs/OTA_WORKFLOW.md) — local secrets setup, USB
+  flash and (once implemented) Wi-Fi OTA upload commands
+- [`docs/ANIMATION_RENDERING_LESSONS.md`](docs/ANIMATION_RENDERING_LESSONS.md)
+  — **the Rage hard-freeze incident (2026-08-22) and the 10 Sunny Display
+  rendering rules.** Read this before adding ANY runtime rotation/scale,
+  background decoration, or memory-sensitive rendering change
+- The body project's `docs/current/ENGINEERING_LESSONS.md` §11 — the *why*
+  behind the UI/state architecture
+
+**Flash is the binding constraint: `app0` is 93.3% full.** New visual
+assets go on the microSD card, not into firmware.
+
+### Historical milestones
+
 **Sunny V1.2 Beta 1 checkpoint** — see
 [`docs/V1_2_BETA1_STATUS.md`](docs/V1_2_BETA1_STATUS.md) for the full
 checkpoint record (both controllers, test/build results, physical
@@ -47,10 +77,21 @@ next UI-design sprint to build on — none of those six screens have real
 content yet. The calibration screen remains reachable as a
 diagnostic/manual mode for future recalibration.
 
-This board currently runs **completely standalone** — its own USB-C for
-power and programming, no electrical connection to the Sunny body
-controller yet. See `docs/DISPLAY_HARDWARE.md`'s "Standalone-first
-safety rule".
+> **SUPERSEDED:** this section previously ended "This board currently runs
+> **completely standalone** — its own USB-C for power and programming, no
+> electrical connection to the Sunny body controller yet." That is no
+> longer true. The board runs from Sunny's 5V rail through the P2
+> connector, which also carries the UART link.
+>
+> **Standalone operation is still fully supported** (P2 absent → the UI
+> boots and runs normally, `isBodyLinked()` stays false, nothing is gated
+> on the link) — it is simply no longer the *only* mode.
+>
+> **[PHYS] Never connect the touchscreen's USB-C and Sunny's 5V rail at
+> the same time** — P2 pin 1's raw +5V node has no diode isolation from
+> the Type-C VBUS pins. To flash: unplug P2 → connect USB-C → flash →
+> disconnect USB-C → reconnect P2. See
+> [`docs/DISPLAY_BODY_LINK.md`](docs/DISPLAY_BODY_LINK.md).
 
 ## Build
 

@@ -104,6 +104,9 @@ void printCaptureReport(const char *how) {
 
 bool isMicRecordingActive() { return recording; }
 
+uint32_t micRecordedSeconds() { return (uint32_t)(recordedCount / I2S_SAMPLE_RATE); }
+bool micHaveRecording() { return haveRecording; }
+
 bool startMicRecording() {
   if (recording) {
     Serial.println(F("[MICREC] Already recording -- 'record stop' to finish"));

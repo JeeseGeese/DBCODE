@@ -53,6 +53,21 @@ AudioCategory audioSelectedCategory();
 int audioSelectedIndex();  // -1 when nothing is selected in the active category
 const AudioFileEntry *audioSelectedFile();
 
+// ---- Authoritative state from the Body ----
+// The recorder lives on the Body ESP32 (MicRecorder.h) and the BODY DECIDES.
+// This module never infers that a recording started because a button was
+// tapped; the screen sends a command and then waits to be TOLD. That is why
+// recordStart()/recordStop()/playSelected() below no longer set the transport
+// themselves once the link is driving it -- applyBodyTransport() does.
+//
+// Kept as a plain setter with no LinkManager dependency so this file stays
+// pure logic and host-testable; main.cpp feeds it from the link.
+void applyBodyTransport(AudioTransport state, uint32_t seconds);
+
+// True once the Body has told us a real recorder state. Until then the UI
+// must not present a transport state as fact.
+bool audioTransportKnown();
+
 // ---- Transport ----
 // nowMs is passed in rather than read from millis() so this stays free of
 // Arduino dependencies and the elapsed-time logic is testable.

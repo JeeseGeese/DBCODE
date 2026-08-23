@@ -85,6 +85,9 @@
 #define LV_LOG_PRINTF 1
 
 // Asserts on for bring-up (catches misuse early); can be relaxed later.
+// Controlled reboot instead of LVGL's default `while(1);` permanent wedge.
+#define LV_ASSERT_HANDLER_INCLUDE "sunny_lv_assert.h"
+#define LV_ASSERT_HANDLER sunny_lv_assert_fatal();
 #define LV_USE_ASSERT_NULL 1
 #define LV_USE_ASSERT_MALLOC 1
 

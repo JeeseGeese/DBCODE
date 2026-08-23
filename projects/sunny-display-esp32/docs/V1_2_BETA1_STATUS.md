@@ -153,6 +153,16 @@ boards remain electrically unconnected by design (see
 
 ## Known Limitations
 
+> **HISTORICAL RECORD — the first two limitations below are RESOLVED (do not
+> rewrite this record).** As of 2026-08-17+ the touchscreen and body
+> controller **are** integrated for live state exchange over the P2/UART0
+> link (see [`DISPLAY_BODY_LINK.md`](DISPLAY_BODY_LINK.md)), the two boards
+> **are** electrically connected (touchscreen powered from Sunny's 5V rail
+> through P2 pin 1, USB-C disconnected), and V1.2.3–V1.2.7 have all shipped
+> and been physically validated. V1.2.8 (integrated validation + V1.2
+> checkpoint) has not been cut. The remaining limitations below still stand.
+> This section is preserved as the accurate record of the Beta 1 checkpoint.
+
 - The touchscreen and body controller are **not yet integrated** for
   live state exchange — no communication transport exists yet
   (`DISPLAY_HARDWARE.md`'s "Future ESP32-to-ESP32 communication"

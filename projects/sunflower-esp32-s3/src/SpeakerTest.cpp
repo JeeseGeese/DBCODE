@@ -164,7 +164,27 @@ bool playbackFaultLatched = false;
 // see SPEAKER_VOLUME_* in Config.h. Persists across presets/tests (not
 // across reboot -- no settings system exists) so the chosen volume survives
 // interruption by another command.
-uint8_t speakerVolumeIndex = SPEAKER_VOLUME_DEFAULT_INDEX;
+// THE one authoritative Sunny speaker output volume, 0-100%.
+//
+// Was a 7-entry ladder INDEX (35/50/60/70/80/90/100). That model could not
+// express 0 -- setSpeakerVolumePercent() rejected any non-ladder value -- so a
+// user-facing 0-100 control with a real mute was impossible on top of it.
+// It is now a continuous percentage; the ladder survives only as the step
+// table for the console's 'speaker +'/'-' commands, so that UX is unchanged.
+//
+// Boot default remains 70%, the known-good audible baseline every previous
+// physical validation was performed at. Every normal-use playback path scales
+// by this ONE value -- tones, speechtest/musictest, and PCM clips, which is
+// both 'record play' and WAV playback. There is deliberately no second volume
+// anywhere; 'record play <gain>' remains a diagnostic multiplier on top of it,
+// not a competing output control.
+uint8_t speakerVolumePercent = (uint8_t)lroundf(SPEAKER_VOLUME_STEPS_FRACTION[SPEAKER_VOLUME_DEFAULT_INDEX] * 100.0f);
+
+// Live fraction every generator scales by. Read at SAMPLE time for PCM clips,
+// so a volume change is audible during playback instead of only taking effect
+// on the next start -- which is what makes 0% behave as an instant, reversible
+// mute with no reinitialisation of the I2S path.
+float speakerVolumeFraction() { return (float)speakerVolumePercent / 100.0f; }
 
 // --- V1.1 silence/carrier check state ('speaker silencecheck'/
 // 'carriercheck') -- see startSpeakerSilenceCheck()/startSpeakerCarrierCheck()
@@ -443,7 +463,10 @@ bool pcmClipSample(uint32_t sampleIndex, int16_t *outSample) {
   float tMs = (float)sampleIndex * 1000.0f / (float)I2S_SAMPLE_RATE;
   float totalMs = (float)currentPcmClipCount * 1000.0f / (float)I2S_SAMPLE_RATE;
   float env = segmentEnvelope(tMs, totalMs, (float)currentRampMs);
-  *outSample = (int16_t)(env * currentAmplitudeFraction * (float)currentPcmClipData[sampleIndex]);
+  // LIVE volume, not the fraction captured when playback started -- this is
+  // what lets the touchscreen slider change loudness mid-clip, and lets 0%
+  // mute and un-mute without restarting playback.
+  *outSample = (int16_t)(env * speakerVolumeFraction() * (float)currentPcmClipData[sampleIndex]);
   return true;
 }
 
@@ -1248,7 +1271,7 @@ static void armBenchNotes(const BenchNote *notes, uint8_t count) {
 // Automatic volume-ladder diagnostic ORCHESTRATION ('speaker voltest'/
 // 'volquick'/'volstop'/'volstatus') -- see the DATA block (VolLadderStepDef/
 // VOLTEST_FULL_STEPS/VOLTEST_QUICK_STEPS/volActive/etc., declared inside the
-// namespace above, near speakerVolumeIndex) for the full design rationale.
+// namespace above, near speakerVolumePercent) for the full design rationale.
 // Placed here, before initSpeakerTest()/updateSpeakerTest(), so
 // updateVolLadder() is defined before updateSpeakerTest() calls it.
 // ----------------------------------------------------------------------------
@@ -1698,7 +1721,7 @@ static bool startSpeakerBenchPreset(uint8_t presetIndex) {
     return false;
   }
   const SpeakerBenchPreset &preset = SPEAKER_BENCH_PRESETS[presetIndex];
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Tone: %.0f Hz | amplitude=%.0f%% | duration=%lu ms\n", (double)preset.frequencyHz,
                 (double)(amplitudeFraction * 100.0f), (unsigned long)preset.durationMs);
   char label[16];
@@ -1725,33 +1748,45 @@ static const char *speakerVolumeLabel(float fraction) {
 }
 
 void printSpeakerVolume() {
-  float fraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float fraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Volume: %.0f%%%s\n", (double)(fraction * 100.0f), speakerVolumeLabel(fraction));
 }
 
+// The ladder is now only a STEP TABLE for these console commands: they move to
+// the next/previous ladder entry above/below the current continuous value, so
+// 'speaker +'/'-' still feel exactly as before even though the underlying
+// state is continuous.
 void speakerVolumeUp() {
-  if (speakerVolumeIndex + 1 < SPEAKER_VOLUME_STEP_COUNT) speakerVolumeIndex++;
-  else Serial.println(F("[SPEAKER] Volume already at maximum (100%)"));
+  for (uint8_t i = 0; i < SPEAKER_VOLUME_STEP_COUNT; i++) {
+    uint8_t step = (uint8_t)lroundf(SPEAKER_VOLUME_STEPS_FRACTION[i] * 100.0f);
+    if (step > speakerVolumePercent) { speakerVolumePercent = step; printSpeakerVolume(); return; }
+  }
+  if (speakerVolumePercent >= 100) Serial.println(F("[SPEAKER] Volume already at maximum (100%)"));
+  else speakerVolumePercent = 100;
   printSpeakerVolume();
 }
 
 void speakerVolumeDown() {
-  if (speakerVolumeIndex > 0) speakerVolumeIndex--;
-  else Serial.println(F("[SPEAKER] Volume already at minimum (35%)"));
+  for (int i = SPEAKER_VOLUME_STEP_COUNT - 1; i >= 0; i--) {
+    uint8_t step = (uint8_t)lroundf(SPEAKER_VOLUME_STEPS_FRACTION[i] * 100.0f);
+    if (step < speakerVolumePercent) { speakerVolumePercent = step; printSpeakerVolume(); return; }
+  }
+  if (speakerVolumePercent == 0) Serial.println(F("[SPEAKER] Volume already at minimum (0%)"));
+  else speakerVolumePercent = 0;  // the ladder has no zero; the continuous value does
   printSpeakerVolume();
 }
 
+uint8_t getSpeakerVolumePercent() { return speakerVolumePercent; }
+
+// Accepts ANY 0-100 value now (it previously required an exact ladder entry).
+// Clamping happens HERE, at the Body, so no caller -- console or touchscreen --
+// can push the output outside a safe range, and the caller is always told the
+// value that was actually applied via getSpeakerVolumePercent().
 bool setSpeakerVolumePercent(uint8_t percent) {
-  for (uint8_t i = 0; i < SPEAKER_VOLUME_STEP_COUNT; i++) {
-    if ((uint8_t)lroundf(SPEAKER_VOLUME_STEPS_FRACTION[i] * 100.0f) == percent) {
-      speakerVolumeIndex = i;
-      printSpeakerVolume();
-      return true;
-    }
-  }
-  Serial.printf("[SPEAKER] %u%% is not a supported volume level -- use one of: 35/50/60/70/80/90/100\n",
-                (unsigned)percent);
-  return false;
+  if (percent > 100) percent = 100;
+  speakerVolumePercent = percent;
+  printSpeakerVolume();
+  return true;
 }
 
 void printSpeakerBenchHelp() {
@@ -1853,7 +1888,7 @@ bool startSpeakerBenchSweep() {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
     return false;
   }
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Sweep: %.0f -> %.0f Hz | %lus | amplitude=%.0f%%\n", (double)SPEAKER_SWEEP_START_HZ,
                 (double)SPEAKER_SWEEP_END_HZ, (unsigned long)(SPEAKER_BENCH_SWEEP_DURATION_MS / 1000),
                 (double)(amplitudeFraction * 100.0f));
@@ -1869,7 +1904,7 @@ bool startSpeakerBenchMelody() {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
     return false;
   }
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Melody diagnostic started | amplitude=%.0f%%\n", (double)(amplitudeFraction * 100.0f));
   armBenchNotes(SPEAKER_BENCH_MELODY_NOTES, SPEAKER_BENCH_MELODY_NOTE_COUNT);
   startTest(TestKind::BENCH_NOTES, 0.0f, currentBenchNotesTotalMs, 0, amplitudeFraction, "melody diagnostic");
@@ -1881,7 +1916,7 @@ bool startSpeakerBenchChord() {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
     return false;
   }
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.println(F("[SPEAKER] Chord/arpeggio diagnostic started"));
   armBenchNotes(SPEAKER_BENCH_CHORD_NOTES, SPEAKER_BENCH_CHORD_NOTE_COUNT);
   startTest(TestKind::BENCH_NOTES, 0.0f, currentBenchNotesTotalMs, 0, amplitudeFraction, "chord/arpeggio diagnostic");
@@ -1897,7 +1932,7 @@ bool startSpeakerBenchNoise() {
   // louder than the cap, and never louder than whatever the user's bench
   // volume is currently set to, whichever is lower.
   float amplitudeFraction =
-      fminf(SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex], SPEAKER_BENCH_NOISE_MAX_AMPLITUDE_FRACTION);
+      fminf(speakerVolumeFraction(), SPEAKER_BENCH_NOISE_MAX_AMPLITUDE_FRACTION);
   Serial.printf("[SPEAKER] Noise diagnostic started | capped=%.0f%%\n",
                 (double)(SPEAKER_BENCH_NOISE_MAX_AMPLITUDE_FRACTION * 100.0f));
   startTest(TestKind::NOISE, 0.0f, SPEAKER_BENCH_NOISE_DURATION_MS, NOISE_RAMP_MS, amplitudeFraction,
@@ -1961,7 +1996,7 @@ bool startSpeakerLowMidHigh() {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
     return false;
   }
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Low/mid/high diagnostic started | 150/440/1500 Hz | amplitude=%.0f%%\n",
                 (double)(amplitudeFraction * 100.0f));
   armBenchNotes(SPEAKER_LOWMIDHIGH_NOTES, SPEAKER_LOWMIDHIGH_NOTE_COUNT);
@@ -1974,7 +2009,7 @@ bool startSpeakerSpeechTest() {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
     return false;
   }
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Speech-like diagnostic started (original synthetic content) | amplitude=%.0f%%\n",
                 (double)(amplitudeFraction * 100.0f));
   armBenchNotes(SPEAKER_SPEECHTEST_NOTES, SPEAKER_SPEECHTEST_NOTE_COUNT);
@@ -1998,7 +2033,7 @@ bool startSpeakerMusicTest() {
     Serial.println(F("[SPEAKER] Refused -- I2S TX not initialized"));
     return false;
   }
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   Serial.printf("[SPEAKER] Music diagnostic started (original synthetic content) | amplitude=%.0f%% (peak)\n",
                 (double)(amplitudeFraction * 100.0f));
   armMusicTestNotes(SPEAKER_MUSICTEST_NOTES, SPEAKER_MUSICTEST_NOTE_COUNT);
@@ -2020,7 +2055,7 @@ bool startSpeakerPlayBuffer(const int16_t *data, size_t count, const char *label
   pcmLoopEnabled = false;  // clean default for every normal caller; BenchAudio.cpp re-enables explicitly after this returns
   currentPcmClipData = data;
   currentPcmClipCount = count;
-  float amplitudeFraction = SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex];
+  float amplitudeFraction = speakerVolumeFraction();
   uint32_t durationMs = (uint32_t)((uint64_t)count * 1000ULL / I2S_SAMPLE_RATE);
   Serial.printf("[SPEAKER] Playing %s (%lu.%02lus PCM) | amplitude=%.0f%%\n", label,
                 (unsigned long)(durationMs / 1000), (unsigned long)(durationMs % 1000 / 10),
@@ -2166,6 +2201,6 @@ void printSpeakerTestStatus() {
                   (unsigned long)lastPrintedMusicLoop, (unsigned long)songTotalDurationMs);
   }
   Serial.printf("[SPEAKER] volume=%.0f%% silenceCheck=%d carrierCheck=%d isolate=%d\n",
-                (double)(SPEAKER_VOLUME_STEPS_FRACTION[speakerVolumeIndex] * 100.0f), silenceCheckActive ? 1 : 0,
+                (double)(speakerVolumeFraction() * 100.0f), silenceCheckActive ? 1 : 0,
                 carrierCheckActive ? 1 : 0, speakerIsolateActive ? 1 : 0);
 }

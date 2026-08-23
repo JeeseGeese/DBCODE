@@ -8,7 +8,8 @@
 #include "BenchAudio.h"  // isBenchAudioReceiving() -- debug-print suppression during binary load
 #include "HardwareState.h"  // LEDS_READY/MOTOR_READY/BOOT_COMPLETE -- see that header for exactly what each proves
 #include "LedEffects.h"
-#include "SpeakerTest.h"  // isSpeakerReady() -- reused directly, never duplicated
+#include "SpeakerTest.h"
+#include "MicRecorder.h"  // isSpeakerReady() -- reused directly, never duplicated
 
 // LINK layer -- Sunny body <-> touchscreen communication. Physically
 // validated 2026-08-17: 32/32 PING/PONG, 8/8 GET_STATUS, zero desyncs,
@@ -142,6 +143,10 @@ bool nameToBaseEffect(const char *name, BaseEffect *out) {
   return false;
 }
 
+// Forward declaration: the recorder helpers are defined further down, beside
+// the other STATE pushes, but STATUS needs them here.
+const char *recordStateName();
+
 void sendStatus() {
   // 256, not 160: the worst-case rendered line (longest LED_MODE name,
   // every field at its max width) measures 198 chars -- verified with
@@ -160,11 +165,13 @@ void sendStatus() {
   // HardwareState.h for exactly what each does and doesn't prove.
   snprintf(msg, sizeof(msg),
            "STATUS BODY_LIGHTS=%d LED_MODE=%s MUTED=%d AUDIO_LED=%d AUDIO_MOTOR=%d AUDIO_MODE=%d BRIGHTNESS=%u "
-           "MIC_SENSITIVITY=%u LEDS_READY=%d MIC_READY=%d SPEAKER_READY=%d MOTOR_READY=%d BOOT_COMPLETE=%d\n",
+           "MIC_SENSITIVITY=%u LEDS_READY=%d MIC_READY=%d SPEAKER_READY=%d MOTOR_READY=%d BOOT_COMPLETE=%d "
+           "RECORD=%s RECORD_SECS=%lu SPEAKER_VOLUME=%u\n",
            isMuted() ? 0 : 1, BASE_EFFECT_NAMES[(uint8_t)getCurrentBaseEffect()], isMuted() ? 1 : 0,
            isAudioOverlayEnabled() ? 1 : 0, isAudioReactiveMotorEnabled() ? 1 : 0, isUserAudioModeEnabled() ? 1 : 0,
            (unsigned)getBrightnessPercent(), (unsigned)getMicSensitivityPercent(), isLedsReady() ? 1 : 0,
-           isMicReady() ? 1 : 0, isSpeakerReady() ? 1 : 0, isMotorBringupReady() ? 1 : 0, isBodyBootComplete() ? 1 : 0);
+           isMicReady() ? 1 : 0, isSpeakerReady() ? 1 : 0, isMotorBringupReady() ? 1 : 0, isBodyBootComplete() ? 1 : 0,
+           recordStateName(), (unsigned long)micRecordedSeconds(), (unsigned)getSpeakerVolumePercent());
   Serial1.print(msg);
   Serial.printf("[LINK] TX %s", msg);  // msg already ends in \n
 }
@@ -291,6 +298,60 @@ void sendSpeakerPlaybackState() {
   speakerStateEverPushed = true;
 }
 
+// ---- Recorder state (MicRecorder.h) ----
+// The BODY is authoritative: the touchscreen never decides it is recording,
+// it is told. Derived from the recorder's real state so a refusal, an
+// auto-stop at the 30s buffer ceiling, or a capture started from the serial
+// console all reach the display identically -- exactly like the physical
+// buttons already do for Body Lights.
+//
+// PLAYING is reported only when the speaker is busy AND a capture exists to
+// play; the speaker being busy with music1 or a bench tone is NOT the
+// recorder playing, and claiming otherwise would put a false PLAYING on the
+// touchscreen.
+const char *recordStateName() {
+  if (isMicRecordingActive()) return "RECORDING";
+  if (micHaveRecording() && getSpeakerPlaybackState() == SpeakerPlaybackState::PLAYING) return "PLAYING";
+  if (micHaveRecording()) return "STOPPED";
+  return "READY";
+}
+
+String lastPushedRecordState;
+uint32_t lastPushedRecordSecs = 0;
+bool recordStateEverPushed = false;
+
+void sendRecordState() {
+  const char *name = recordStateName();
+  uint32_t secs = micRecordedSeconds();
+  Serial1.printf("STATE RECORD %s\n", name);
+  Serial1.printf("STATE RECORD_SECS %lu\n", (unsigned long)secs);
+  Serial.printf("[LINK] STATE RECORD %s (%lus)\n", name, (unsigned long)secs);
+  lastPushedRecordState = name;
+  lastPushedRecordSecs = secs;
+  recordStateEverPushed = true;
+}
+
+// Speaker volume -- the EXISTING authoritative volume ladder (SpeakerTest.h's
+// speakerVolumeIndex), not a new control. Deliberately reused rather than
+// adding a second volume: this one value already scales every normal-use
+// playback path, so 'record play' and WAV playback both follow it, and a
+// competing display-side gain would fight it.
+//
+// UP/DOWN rather than a raw percentage because setSpeakerVolumePercent()
+// accepts only exact ladder entries (35/50/60/70/80/90/100) and rejects
+// anything else. Letting the BODY step its own ladder means the touchscreen
+// never has to duplicate that table, and can never send a value the Body
+// would refuse. A literal percentage is still accepted for future/servicing
+// use, and is clamped by the Body's own validation.
+uint8_t lastPushedVolume = 0xFF;  // impossible value -- forces an initial push
+
+void sendSpeakerVolumeState() {
+  uint8_t pct = getSpeakerVolumePercent();
+  Serial1.printf("STATE SPEAKER_VOLUME %u\n", (unsigned)pct);
+  Serial.printf("[LINK] STATE SPEAKER_VOLUME %u\n", (unsigned)pct);
+  lastPushedVolume = pct;
+}
+
 void handleLine(const char *line) {
   if (strcmp(line, "PING") == 0) {
     // Debug echo only -- suppressed while a BenchAudio binary load is in
@@ -303,6 +364,63 @@ void handleLine(const char *line) {
     if (!isBenchAudioReceiving()) Serial.println(F("[LINK] TX PONG"));
   } else if (strcmp(line, "PONG") == 0) {
     if (!isBenchAudioReceiving()) Serial.println(F("[LINK] RX PONG"));
+  } else if (strcmp(line, "SPEAKER_VOLUME UP") == 0) {
+    Serial.println(F("[LINK] RX SPEAKER_VOLUME UP"));
+    speakerVolumeUp();          // Body owns the ladder and its own end-stops
+    sendSpeakerVolumeState();   // report what was ACTUALLY applied, not what was asked
+  } else if (strcmp(line, "SPEAKER_VOLUME DOWN") == 0) {
+    Serial.println(F("[LINK] RX SPEAKER_VOLUME DOWN"));
+    speakerVolumeDown();
+    sendSpeakerVolumeState();
+  } else if (strncmp(line, "SPEAKER_VOLUME ", 15) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    // 0 is VALID -- it is mute, the whole point of the continuous range. Only
+    // a non-numeric or out-of-range request is an error. The Body clamps
+    // inside setSpeakerVolumePercent() and always reports what it applied.
+    const char *arg = line + 15;
+    bool numeric = arg[0] != '\0';
+    for (const char *c = arg; *c; c++)
+      if (*c < '0' || *c > '9') numeric = false;
+    int pct = atoi(arg);
+    if (!numeric || pct > 100) {
+      Serial1.print(F("ERR SPEAKER_VOLUME INVALID\n"));
+      Serial.println(F("[LINK] TX ERR SPEAKER_VOLUME INVALID"));
+    } else {
+      setSpeakerVolumePercent((uint8_t)pct);
+    }
+    sendSpeakerVolumeState();  // truth either way -- a refusal cannot leave a fake value on screen
+  } else if (strcmp(line, "RECORD START") == 0) {
+    Serial.println(F("[LINK] RX RECORD START"));
+    // startMicRecording() enforces the existing mutual exclusion (it refuses
+    // while the speaker is playing). We do NOT second-guess it here -- the
+    // Body's safety logic stays the single authority, and we simply report
+    // what it decided.
+    if (!startMicRecording()) {
+      Serial1.print(F("ERR RECORD REFUSED\n"));
+      Serial.println(F("[LINK] TX ERR RECORD REFUSED"));
+    }
+    sendRecordState();  // truth either way -- the UI corrects itself on refusal
+  } else if (strcmp(line, "RECORD STOP") == 0) {
+    Serial.println(F("[LINK] RX RECORD STOP"));
+    if (!stopMicRecording()) {
+      Serial1.print(F("ERR RECORD REFUSED\n"));
+      Serial.println(F("[LINK] TX ERR RECORD REFUSED"));
+    }
+    sendRecordState();
+  } else if (strcmp(line, "RECORD PLAY") == 0) {
+    Serial.println(F("[LINK] RX RECORD PLAY"));
+    if (!startMicRecordPlayback(1.0f)) {
+      Serial1.print(F("ERR RECORD REFUSED\n"));
+      Serial.println(F("[LINK] TX ERR RECORD REFUSED"));
+    }
+    sendRecordState();
+  } else if (strcmp(line, "RECORD STATUS") == 0) {
+    Serial.println(F("[LINK] RX RECORD STATUS"));
+    sendRecordState();
+  } else if (strncmp(line, "RECORD", 6) == 0) {
+    Serial.printf("[LINK] RX %s\n", line);
+    Serial1.print(F("ERR unrecognized RECORD argument\n"));
+    Serial.println(F("[LINK] TX ERR unrecognized RECORD argument"));
   } else if (strcmp(line, "GET_STATUS") == 0) {
     Serial.println(F("[LINK] RX GET_STATUS"));
     sendStatus();
@@ -452,6 +570,19 @@ void updateLinkManager(unsigned long nowMs) {
   // changed getSpeakerPlaybackState(), this is the one path that notices
   // and pushes STATE SPEAKER, same principle as every field above.
   if (!speakerStateEverPushed || getSpeakerPlaybackState() != lastPushedSpeakerState) sendSpeakerPlaybackState();
+
+  // Recorder state -- same change-detection push as everything else, which is
+  // what makes the touchscreen correct no matter WHO acted: a 'record start'
+  // typed at the serial console, or the recorder auto-stopping at its 30s
+  // buffer ceiling, both reach the display unsolicited. The seconds field is
+  // included in the comparison so a live capture ticks the touchscreen timer
+  // from the Body's real sample count rather than a locally guessed clock.
+  if (lastPushedVolume != getSpeakerVolumePercent()) sendSpeakerVolumeState();
+
+  if (!recordStateEverPushed || lastPushedRecordState != recordStateName() ||
+      lastPushedRecordSecs != micRecordedSeconds()) {
+    sendRecordState();
+  }
 
   // Mic Level telemetry -- deliberately NOT change-detection (see
   // sendMicLevel()'s comment): rate-capped AND change-thresholded so

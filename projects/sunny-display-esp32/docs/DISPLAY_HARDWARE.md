@@ -98,7 +98,13 @@ marked otherwise.
 | MISO (DOUT) | 39 (input-only) | CONFIRMED |
 | IRQ/PEN | 36 (input-only, active-LOW on contact) | CONFIRMED |
 
-### MicroSD (shares its SPI bus with the expansion header — not used by Phase 1)
+### MicroSD (hardware VSPI — now the primary asset store)
+
+**UPDATED (V1.2.3+):** no longer "unused." The card holds every animation
+frame and all 55 stage power-on lighting states (~5.8MB), streamed at
+runtime; it took the freed hardware VSPI host when the LCD moved to HSPI.
+See `V1.2.5_TOUCHSCREEN_VALIDATION.md` §2 for the firmware-flash-vs-SD
+split and the numbers that force it.
 
 | Signal | GPIO | Confidence |
 |---|---|---|
@@ -255,15 +261,27 @@ future session doesn't have to rediscover it — if buffer size is ever
 increased again (e.g. for smoother animation), re-verify against a
 clean build rather than assuming headroom exists.
 
-**Measured, current build (Phase 1 screen, LVGL defaults except
-LABEL/BUTTON):**
+**Measured, current build (2026-08-18, full three-screen UI + animation
+engine + body link — measured from `.pio/build/esp32-wroom-32e/`):**
 
-- RAM (DRAM): 111,224 / 327,680 bytes (33.9%)
-- Flash: 661,477 / 1,310,720 bytes (50.5% of the *app partition* — note
-  this is the default `esp32dev` board's partition scheme, not
-  necessarily using the full confirmed 4MB flash; revisit the partition
-  table if a future feature needs more app space, e.g. SD-card asset
-  loading)
+- Static DRAM: ~115,372 / 327,680 bytes (~35%) — `.dram0.data` 17,772 +
+  `.dram0.bss` 97,600
+- Flash: **1,223,184 / 1,310,720 bytes (93.3%)** of the `app0` partition
+
+> **SUPERSEDED:** the original Phase 1 figures recorded here were
+> RAM 111,224 (33.9%) / Flash 661,477 (50.5%). Flash has since roughly
+> doubled. **Flash headroom is now the binding constraint on this board.**
+
+Partition table (default `esp32dev` 4MB scheme, confirmed by decoding the
+built `partitions.bin`): `nvs` 20KB, `otadata` 8KB, `app0` 1.25MB,
+`app1` 1.25MB, `spiffs` 1.375MB, `coredump` 64KB. Note `app1`/`otadata`
+exist — an application-level self-update is *structurally* possible one
+day, but **nothing implements OTA today**; see "Flashing vs. self-update"
+below.
+
+**[RULE] New visual assets are microSD-first.** Baking another `.c` pixel
+array into firmware is a deliberate, justified decision at 93.3% full — not
+a default. See `V1.2.5_TOUCHSCREEN_VALIDATION.md` §2.
 
 **UI tick/refresh rate:** LVGL's own defaults — 30ms draw period, 30ms
 input-read period (~33Hz), unchanged from the library default since
@@ -304,7 +322,14 @@ UI SCREENS:
                          one consumer of Calibration.h's math and TouchManager's raw accessor
 
 COMMUNICATION:
-  Not implemented yet -- see "Future ESP32-to-ESP32 communication" below.
+  LinkManager.h/.cpp     body <-> display link: classifies inbound lines, caches the last
+                         CONFIRMED body state (never an unconfirmed request), sends commands,
+                         drives the 3s PING heartbeat / 8s link timeout. Shares UART0/`Serial`
+                         with the console and the "SFX ..." dev commands -- it does NOT own a
+                         second UART and never reads Serial itself; main.cpp's single existing
+                         Serial-reading block calls handleLinkLine() for any line that isn't an
+                         "SFX ..." command (preserving the single-reader discipline).
+                         Canonical protocol record: docs/DISPLAY_BODY_LINK.md.
 ```
 
 Single-owner conventions mirror the body project's own architecture
@@ -482,65 +507,98 @@ exercises the *applied* `CAL_*` constants end-to-end rather than
 re-deriving anything. `showScreen(SunnyUIScreen::CALIBRATION)` remains
 available as a diagnostic/manual mode for future recalibration.
 
-## Standalone-first safety rule (current phase)
+## Body integration — SUPERSEDED "standalone-first safety rule"
 
-**Power:** this board's own USB-C only.
-**Programming:** this board's own USB-C only.
-**Do NOT connect yet:** Sunny body ESP32-S3 UART, Sunny 5V rail, Sunny
-3.3V rail, Sunny ground, or any Sunny GPIO to this board, in any
-combination.
+> **SUPERSEDED 2026-08-17.** This section previously read *"Standalone-first
+> safety rule (current phase) — Power: this board's own USB-C only.
+> Programming: this board's own USB-C only. Do NOT connect yet: Sunny body
+> ESP32-S3 UART, Sunny 5V rail, ... in any combination."* That rule did its
+> job (it kept a second board out of an open brownout investigation) and is
+> now retired. Integration is **built, wired, and physically validated.**
+> The historical rationale is preserved above; the operating rules below
+> replace it.
 
-Rationale: Sunny V1.1's power/brownout investigation (see the body
-project's `docs/current/POWER.md`) is recent and not fully closed;
-introducing a second board electrically before this one's own
-standalone operation is proven adds a new variable to an
-already-open investigation. Electrical integration is a later V1.2
-phase, not part of Phase 1.
+**Canonical record: [`DISPLAY_BODY_LINK.md`](DISPLAY_BODY_LINK.md)** — wiring
+table, full protocol, timing, and the validation evidence. Summary of the
+operating rules that supersede the old one:
 
-## Future ESP32-to-ESP32 communication (design only — not implemented)
+- **Power:** Sunny's regulated 5V rail, through the P2 "Serial Port"
+  connector's pin 1. The touchscreen's USB-C is **disconnected** during
+  normal operation.
+- **Data:** the same P2 connector's pins 3/4 (TXD0/RXD0) to the Body's
+  `Serial1` on GPIO12/GPIO13, 115200 baud. One 4-pin harness carries both
+  power and data.
+- **[PHYS] CRITICAL POWER RULE — never connect the touchscreen's USB-C and
+  Sunny's external 5V simultaneously.** Proven unsafe directly from the
+  schematic: P2 pin 1's raw `+5V` node has zero diode isolation from the
+  Type-C connector's VBUS pins, so two independently-driven sources on that
+  node risks backfeeding the USB host.
+- **Programming:** unplug the P2 harness, connect USB-C, flash, disconnect
+  USB-C, reconnect P2. The Body's own USB-C may stay connected throughout —
+  only the touchscreen side has this mutual exclusion.
+- **Standalone still works and is still a requirement.** With P2 absent the
+  display boots and runs its full UI, `isBodyLinked()` simply stays false,
+  and no UI/animation code path is gated on link state. The Loading screen
+  falls back to "Body Offline / Standalone mode" after 10s.
 
-**Constraint that shapes this:** per the GPIO audit above, this board
-has effectively **one** free bidirectional pin (IO27) and one free
-input-only pin (IO35). The exposed "Serial Port" header shares UART0
-with the USB programming/debug console — using it for body-controller
-communication would contend with the normal upload/monitor workflow and
-risk interacting with the CH340C's auto-reset circuit in surprising
-ways.
+## ESP32-to-ESP32 communication — IMPLEMENTED (supersedes the design-only analysis)
 
-**Recommendation:** do NOT use the exposed UART0-based "Serial Port"
-header for inter-controller communication. If UART is still the chosen
-transport once this phase is reached, it would need to be a
-software-configured *second* UART instance remapped via the ESP32
-classic's GPIO matrix onto IO27 (TX) — but IO35 being input-only means a
-true bidirectional second UART isn't available without giving up one of
-the currently-claimed pins (e.g. repurposing the RGB LED or SD/expansion
-header), which would be a real, currently-undesirable tradeoff. This
-needs a deliberate decision, not an assumption, when V1.2.4 is actually
-reached — flagging it now so it isn't rediscovered late.
+> **SUPERSEDED 2026-08-17.** This section previously concluded: *"do NOT use
+> the exposed UART0-based 'Serial Port' header for inter-controller
+> communication"*, and proposed remapping a second UART onto IO27 instead.
+> **That recommendation was overturned by physical testing, and P2/UART0 is
+> the shipped transport.** The original analysis was not wrong about the
+> *mechanism*, only about the *outcome*; its substance is summarized below
+> rather than quoted, and the full original text is recoverable from git
+> history (`git show 5152329:projects/sunny-display-esp32/docs/DISPLAY_HARDWARE.md`).
 
-**Conceptual protocol (Phase 1 of communication, itself a LATER V1.2
-sub-phase — see "V1.2 internal roadmap" in `ROADMAP.md`):**
+**What the analysis got right:** P2 *is* UART0, shared with the onboard
+CH340 USB-serial bridge — confirmed in the manufacturer's own schematic
+("connected to the same serial port as the onboard USB-to-serial port
+module"). It is not an independent second UART. The board really does have
+only one free bidirectional GPIO (IO27) plus one input-only pin (IO35).
 
-```
-DISPLAY -> BODY:  PING
-BODY -> DISPLAY:  PONG
-```
+**What only the physical test could settle:**
 
-Then eventually:
+- **[PHYS] With USB-C disconnected, the link works cleanly.** 32/32
+  PING/PONG, 8/8 `GET_STATUS`, zero desyncs, over ~95s with the full
+  animation family running at 98-100% timing accuracy — powered solely from
+  Sunny's 5V rail through P2 pin 1. The CH340 stays *powered* in this
+  configuration (its rail is the same one P2 feeds), but a powered-but-not-
+  enumerated bridge does not contend. The schematic alone could not have
+  predicted this; only the measurement could.
+- **[PHYS] With USB-C connected, the link is totally blocked.** The CH340's
+  continuously-driven TXD contends with the Body's TX on the shared RXD0
+  net — measured as a hard block, 0/20 replies during active USB monitoring.
+  Do not expect the link to work in that configuration.
 
-```
-BODY -> DISPLAY (state):    LED effect, overlay, brightness, mute,
-                             Audio Mode, MusicMotor state, speaker
-                             volume, microphone activity,
-                             behavior/personality, diagnostics
-DISPLAY -> BODY (command):  effect changes, overlay changes,
-                             brightness, mute, Audio Mode, motion
-                             controls, speaker volume
-```
+**Consequence for the firmware:** the link shares the **same `Serial`
+object** as every debug log line and the `SFX ...` dev-command parser.
+`LinkManager` deliberately does not read `Serial` itself; `main.cpp`'s one
+existing Serial-reading block calls `handleLinkLine()` for any line that
+isn't an `SFX ...` command, preserving the single-reader discipline.
 
-Protocol framing (message format, error handling, timeout/heartbeat
-behavior) is intentionally undesigned until the transport question above
-is actually resolved.
+**The conceptual protocol sketched here (`PING`/`PONG`, then state and
+command families) is now real and considerably larger** — see
+[`DISPLAY_BODY_LINK.md`](DISPLAY_BODY_LINK.md) for the authoritative
+message list, timing, reconnect behavior and parsing rules. Do not maintain
+a second protocol description in this file.
+
+## Flashing vs. application-level self-update
+
+Two different things, deliberately kept as two different words:
+
+- **ROM-bootloader flashing** needs more than TX/RX — it needs the
+  auto-reset sequence a USB-serial bridge drives on **EN** and **GPIO0**
+  via DTR/RTS. P2 has four pins (+5V, GND, TXD0, RXD0) and none of them is
+  a boot-mode control. **P2 cannot flash this board.** The USB-C
+  unplug/replug workflow above is the only flashing path.
+- **Application-level self-update (OTA)** would run from within the running
+  firmware, and the partition table does provide `otadata` + `app0` + `app1`
+  (1.25MB each). **[OPEN] Nothing implements it. There is no UART OTA and
+  no self-update of any kind today** — this is recorded as a future
+  *possibility* only, and `app0` is already 93.3% full.
+
 
 ## Serial console clarity (two independently programmable ESP32s)
 
@@ -552,6 +610,13 @@ To avoid ever confusing which console belongs to which board:
   controller starting (Phase 1 -- display/touch bring-up)`, immediately
   followed by `[SYSTEM] STANDALONE MODE -- no connection to the Sunny
   body ESP32-S3 controller`.
+  > **Note (stale banner text, firmware unchanged):** those two lines are
+  > still printed verbatim by `setup()`, but the second one no longer
+  > describes reality — the body link is implemented and validated. The
+  > banner is left alone here because this section's job is *identifying
+  > which console you're looking at*, and for that it still works. Do not
+  > read it as a statement about integration status; see
+  > [`DISPLAY_BODY_LINK.md`](DISPLAY_BODY_LINK.md).
 
 Log line prefixes are also disjoint by convention: this project uses
 `[DISPLAY]`/`[TOUCH]`/`[SCREEN]`/`[LVGL]`; the body project uses
@@ -562,10 +627,21 @@ Both boards' serial monitors must be opened against their own USB port —
 consistent between the two boards or across sessions**; always confirm
 via `pio device list` before connecting to either.
 
-## Power-integration considerations (not yet connected — informational only)
+## Power integration — RESOLVED in practice
 
-To be determined before any future electrical integration (do not guess
-these now):
+> **UPDATED 2026-08-17.** This section was written as "not yet connected —
+> informational only." The boards **are** now connected: the touchscreen
+> runs from Sunny's regulated 5V rail through P2 pin 1, with its own USB-C
+> disconnected, and has been validated in that configuration (~95s
+> continuous, full animation family, zero link desyncs). Common ground is
+> wired via P2 pin 2. The 3.3V/3.3V logic-level question is settled by
+> operation. The open items below are the ones that genuinely remain open:
+> **this board's typical/peak current draw has still never been measured**,
+> and it has not been characterized against Sunny's combined-load budget.
+> Treat the notes below as the original analysis, retained for its
+> reasoning.
+
+Original analysis (pre-integration):
 
 - This board's own regulator (ME6217C33M5G) accepts 2V-6.5V input and
   outputs regulated 3.3V at up to 800mA — meaning the board's own 5V
@@ -594,22 +670,60 @@ V1.2.1  Display hardware identification + standalone firmware bring-up   <- COMP
 V1.2.2  LVGL + resistive-touch validation/calibration                    <- COMPLETE, physically validated
                                                                               (fitted linear model, fixed 2026-08-09)
         BETA 1 CHECKPOINT (sunny-v1.2-beta1) cut here -- see V1_2_BETA1_STATUS.md
-V1.2.3  Sunny UI foundation
-V1.2.4  ESP32-S3 <-> Display ESP32 communication
-V1.2.5  Live Sunny status screens
-V1.2.6  Touchscreen controls
-V1.2.7  Animations/personality UI
-V1.2.8  Integrated validation + V1.2 checkpoint
+V1.2.3  Sunny UI foundation                                              <- COMPLETE (HOME/STATUS/DIAG, SD bring-up)
+V1.2.4  ESP32-S3 <-> Display ESP32 communication                         <- COMPLETE, physically validated 2026-08-17
+                                                                              (P2/UART0 -- see DISPLAY_BODY_LINK.md)
+V1.2.5  Live Sunny status screens                                        <- COMPLETE, milestone tagged
+                                                                              sunny-touchscreen-v1.2.5
+V1.2.6  Touchscreen controls                                             <- COMPLETE (Body Lights, 9 LED modes,
+                                                                              brightness, Audio Reactive/Motor,
+                                                                              mic sensitivity + level, hardware status,
+                                                                              event-driven Loading)
+V1.2.7  Animations/personality UI                                        <- COMPLETE (SD-streamed animation family +
+                                                                              stage power-on + idle auto-cycle)
+V1.2.8  Integrated validation + V1.2 checkpoint                          <- NOT YET CUT
 ```
+
+**Status note:** the sub-phases above did not land in strict numeric order
+— V1.2.5's animation/UI milestone was validated and tagged before the
+V1.2.4 link work, and controls arrived incrementally as paired Body/Display
+commits rather than one V1.2.6 drop. The list reflects what is done, not a
+schedule that was followed literally.
 
 V1.3 (Raspberry Pi) does not begin until this entire sequence completes
 and its own checkpoint is reviewed/approved.
 
-## Later Sunny UI architecture (design only — not implemented)
+## Later Sunny UI architecture — SUPERSEDED by the shipped three-screen design
 
-Planned screens, kept flexible for V1.3 Raspberry Pi integration later
-(a future Pi could become another state source feeding the same UI
-screens without redesigning them):
+> **SUPERSEDED.** The six-screen plan below (HOME/AUDIO/MOTION/LEDS/
+> DIAGNOSTICS/SETTINGS) was never built. The UI that shipped and was
+> physically approved is **three screens — HOME, STATUS, DIAG** — sharing
+> one identical header/nav:
+>
+> - **HOME** — layered composition of approved rendered art (baked
+>   background, shared header image, one Sunny sprite layer), the stage
+>   power-on sequence, the animation family, a live status readout pill,
+>   and the 4-circle mode cluster. A picture with hitboxes.
+> - **STATUS** — every real Body control and reading: Body Lights, the 9
+>   canonical LED modes, Body Brightness, Audio Reactive, Audio Motor, Mic
+>   Sensitivity, Mic Level, and the five hardware-readiness rows. A
+>   scrollable LVGL re-flow.
+> - **DIAG** — display-local concerns only: Light/Dark/Party theme and the
+>   real backlight-PWM brightness slider.
+>
+> The old plan's AUDIO/MOTION/LEDS content was consolidated into STATUS
+> rather than split across four screens — on a 320x240 panel, fewer screens
+> with real content beat more screens with thin content.
+>
+> `UIState.h`'s `SunnyUIScreen` enum and `Screens.cpp`'s placeholder
+> dispatcher still contain the six legacy values, but the production build
+> does not use them: `main.cpp` builds HOME/STATUS/DIAG as its own LVGL
+> screens, and the `Screens.cpp` path is only reachable via the
+> `TOUCH_VALIDATION_BOOT=1` dev flag. **[OPEN]** That legacy enum/dispatcher
+> is now dead weight in a 93.3%-full flash image — a candidate for removal,
+> not addressed in this pass.
+
+Original plan, retained for its Pi-compatibility reasoning:
 
 - **HOME** — Sunny face/personality animation, basic system state, quick status.
 - **AUDIO** — mic activity, speaker volume, AudioOverlay, Audio Mode.

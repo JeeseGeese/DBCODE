@@ -42,7 +42,6 @@
 // ---------------------------------------------------------------------------
 #define TOUCH_VALIDATION_BOOT 0
 
-extern const lv_image_dsc_t sunny_home_bg_image;  // Home background layer, 320x240
                                                   // (gradient + glow + IDLE badge +
                                                   // Idle button; no header, no Sunny)
 extern const lv_image_dsc_t sunny_idle_sprite;    // Sunny idle pose, 133x120 RGB565A8
@@ -79,13 +78,13 @@ constexpr int HEADER_H = 146;  // logo-free full-width header at top of screen; 
 // keeps rendering ON TOP of that reclaimed region -- see
 // buildStageScreen()'s z-order comment for how.
 constexpr int STATUS_DIAG_CONTENT_TOP_Y = 100;
+constexpr int TOOL_HEADER_H = 36;  // focused tool screens (buildToolScreen) -- compact bar, no banner art
 
 lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
 lv_obj_t *diagScreen = nullptr;
 lv_obj_t *audioScreen = nullptr;  // DIAG sub-screen (AUDIO LAB) -- not a 4th nav destination
 lv_obj_t *sunnySprite = nullptr;   // the ONE Sunny foreground layer -- idle sprite or SD frame
-lv_obj_t *homeBgImage = nullptr;     // Home's baked light-mode background (hidden in dark/party)
 lv_obj_t *homeHeaderImage = nullptr;  // the fully-lit runtime header (hidden during stage power-on)
 
 void showHomeScreen();
@@ -288,7 +287,6 @@ int rageStep = 0, rageCycleInStep = 0;  // approved five-step speed ramp positio
 constexpr int SUNNY_BOX_X = 74, SUNNY_BOX_TOP = 64;  // 173x173 box; bottom = 237
 
 void idleWobbleY(void *obj, int32_t v) { lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(obj), v, 0); }
-void idleWobbleRot(void *obj, int32_t v) { lv_image_set_rotation(static_cast<lv_obj_t *>(obj), v); }
 
 volatile uint32_t prefetchGen = 0;  // bumped on every animation/frame-target change; stale results are ignored
 
@@ -310,6 +308,15 @@ void startIdleAnimation() {
   currentAnimState = SunnyAnimState::IDLE;
   noteUserInteraction();  // entering idle re-arms the fresh 30s sway window
   setStatusReadout("IDLE", COL_CHARCOAL, 0xFFFFFF);
+  // NO rotation animation here. A non-zero rotation forces LVGL's transform
+  // draw path (inverse-map + bilinear) over the 173x157 = 27,161px idle
+  // sprite -- 2.3x Gyrate's redraw area, the largest in the whole animation
+  // system, stepped at LV_DEF_REFR_PERIOD (30ms), the shortest interval in
+  // the system. At the measured 2.02us/px blit rate that is >=55ms per
+  // redraw against a 30ms budget, before the transform penalty, and it
+  // bought +/-0.6deg of visible motion. The vertical sway below keeps Idle
+  // alive on the plain blit path. Pivot stays set for RAGE, which reassigns
+  // it per frame anyway; with rotation and scale both neutral it is inert.
   lv_image_set_pivot(sunnySprite, 87, 138);  // 50% x, 88% y of the 173x157 idle sprite
   lv_anim_t a;
   lv_anim_init(&a);
@@ -321,17 +328,7 @@ void startIdleAnimation() {
   lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
   lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
   lv_anim_start(&a);
-  lv_anim_t r;
-  lv_anim_init(&r);
-  lv_anim_set_var(&r, sunnySprite);
-  lv_anim_set_exec_cb(&r, idleWobbleRot);
-  lv_anim_set_values(&r, -6, 6);  // lv rotation is 0.1deg units -> +/-0.6deg
-  lv_anim_set_duration(&r, 1400);
-  lv_anim_set_playback_duration(&r, 1400);
-  lv_anim_set_repeat_count(&r, LV_ANIM_REPEAT_INFINITE);
-  lv_anim_set_path_cb(&r, lv_anim_path_ease_in_out);
-  lv_anim_start(&r);
-  Serial.println(F("[ANIM] IDLE start"));
+  Serial.println(F("[ANIM] IDLE start (sway only, no rotation)"));
 }
 
 // Bulk frame loader: one SD read of the whole .bin into a heap buffer,
@@ -348,7 +345,11 @@ void startIdleAnimation() {
 // staging 46KB (23 of 27 frames fit; the 4 oversized blur frames fall
 // back to a synchronous read). Prefetched data is memcpy'd to the display
 // buffer on swap (~2ms) -- far cheaper than the ~30ms SD read it hides.
-constexpr size_t HB_BUF_DISPLAY_SIZE = 51 * 1024;  // largest frame is 50,904B
+// Largest frame across ALL animations, verified by regenerating every
+// converter and measuring the output: Headbang f13 (160x106 RGB565A8).
+// Rage max 47,964B (r07); Gyrate 14,016B; Rail intro 30,965B; wave 21,623B.
+constexpr size_t LARGEST_ANIM_FRAME_BYTES = 50892;
+constexpr size_t HB_BUF_DISPLAY_SIZE = 51 * 1024;  // 52,224B -- holds LARGEST_ANIM_FRAME_BYTES
 uint8_t *hbBufDisplay = nullptr, *hbBufPrefetch = nullptr;
 size_t hbPrefetchCap = 0;  // sized at boot from the actual largest free block
 volatile size_t prefetchBytes = 0;
@@ -371,6 +372,88 @@ uint32_t cycleStartMs = 0;
 int displayedPos = -1, prefetchPos = -1;
 int clockPercent = 100;  // SFX TEMPO 100|95|90 for physical comparison
 uint32_t statRendered = 0, statSkipped = 0, statRenderSumMs = 0, statRenderMaxMs = 0;
+uint32_t statSyncFallback = 0;  // frames too big for the prefetch buffer -> blocking SD read in animTick
+
+// ---- Frame-pacing (jitter) instrumentation -- MEASUREMENT ONLY -------------
+// Perceived smoothness tracks frame-to-frame PRESENTATION INTERVAL consistency,
+// not average render time or average skip% (Rail Rider renders slower and skips
+// more than Rage, yet is physically smooth). These are 1ms-bin histograms in
+// .bss (2,560B static -- NOT heap; runtime heap min is ~12KB and must not move).
+// Nothing is printed from animTick(); the summary is emitted on demand from the
+// console handler in loop(). ANIM_CYCLE_STATS_SERIAL stays 0.
+constexpr int JIT_BINS = 256;                  // 1ms bins, 0..254ms, 255 = overflow
+uint16_t jitHist[5][JIT_BINS];
+uint32_t jitCount[5], jitMin[5], jitMax[5], jitWait[5];
+uint64_t jitSum[5], jitSumSq[5];
+uint32_t jitLastPresentMs = 0;                 // 0 = no previous frame in this run
+
+// ---- Heap fragmentation probe (Incident #3) --------------------------------
+// LVGL's software transform allocates transformed_buf, HARD-CAPPED at
+// MAX_BUF_SIZE = 4*hor_res*color_size = 4*320*2 = 2560B (lv_draw_sw_img.c:36).
+// Measured demand across all 24 Rage frames: 2268-2544B. Incident #3 died on
+// that allocation while esp_get_free_heap_size() reported 14,448B FREE --
+// so the suspect is loss of a large enough CONTIGUOUS block, not exhaustion.
+// Only Rage reaches this path (applyRageTransform is the sole per-frame caller
+// of lv_image_set_rotation/scale_x/scale_y). Sampled once per RENDERED frame;
+// at most 5 threshold lines are ever emitted, so this cannot become the flood.
+// ---- RAGE ENTRY breadcrumbs (Incident #4) ----------------------------------
+// lv_malloc -> lv_malloc_core -> malloc() -> ESP-IDF MALLOC_CAP_DEFAULT.
+// We therefore query MALLOC_CAP_DEFAULT (the pool LVGL actually draws from) and
+// also 8BIT for cross-checking. Traced for the first few presentations after a
+// Rage entry only -- steady state prints nothing.
+int rageTrace = 0;
+void rbc(const char *tag) {
+  if (rageTrace <= 0) return;
+  Serial.printf("[RAGE-ENTRY %s] free=%lu largest=%lu lg8=%lu min=%lu\n", tag,
+                (unsigned long)esp_get_free_heap_size(),
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT),
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                (unsigned long)esp_get_minimum_free_heap_size());
+}
+uint32_t heapLbMin = 0xFFFFFFFF, heapLbMinFree = 0;
+uint32_t heapLbLast = 0, heapFreeLast = 0;
+uint8_t  heapThreshHit = 0;
+constexpr uint32_t HEAP_THRESH[5] = {8192, 6144, 4096, 3072, 2560};
+int jitWaitedFor = -1;                         // dedupe: one wait counted per target frame
+
+void jitReset() {
+  memset(jitHist, 0, sizeof(jitHist));
+  for (int i = 0; i < 5; i++) { jitCount[i] = jitSum[i] = jitSumSq[i] = 0; jitMax[i] = jitWait[i] = 0; jitMin[i] = 0xFFFFFFFF; }
+  jitLastPresentMs = 0; jitWaitedFor = -1;
+}
+
+uint32_t jitPercentile(int a, uint32_t nth) {   // nth = 1-based rank within jitCount[a]
+  uint32_t seen = 0;
+  for (int b = 0; b < JIT_BINS; b++) { seen += jitHist[a][b]; if (seen >= nth) return (uint32_t)b; }
+  return 0;
+}
+
+void jitReport() {  // called from the console handler -- NEVER from animTick()
+  static const char *nm[] = {"IDLE", "HB", "GYRATE", "RAGE", "RAIL"};
+  Serial.println(F("[JIT] anim  n   min  p50  mean  p95  p99  max  sdev  waits"));
+  for (int a = 0; a < 5; a++) {
+    if (!jitCount[a]) continue;
+    uint32_t n = jitCount[a];
+    uint32_t mean10 = (uint32_t)((jitSum[a] * 10) / n);           // mean x10
+    uint64_t var100 = (jitSumSq[a] * 100) / n - (uint64_t)mean10 * mean10;
+    uint32_t sd10 = 0; while ((uint64_t)(sd10 + 1) * (sd10 + 1) <= var100) sd10++;
+    Serial.printf("[JIT] %-6s %5lu %4lu %4lu %5lu.%lu %4lu %4lu %4lu %4lu.%lu %5lu\n",
+                  nm[a], (unsigned long)n, (unsigned long)jitMin[a],
+                  (unsigned long)jitPercentile(a, (n + 1) / 2),
+                  (unsigned long)(mean10 / 10), (unsigned long)(mean10 % 10),
+                  (unsigned long)jitPercentile(a, (uint32_t)((uint64_t)n * 95 / 100)),
+                  (unsigned long)jitPercentile(a, (uint32_t)((uint64_t)n * 99 / 100)),
+                  (unsigned long)jitMax[a], (unsigned long)(sd10 / 10), (unsigned long)(sd10 % 10),
+                  (unsigned long)jitWait[a]);
+  }
+  Serial.printf("[HEAP] largestBlockMin %lu (freeHeapThen %lu) | now largest %lu free %lu\n",
+                (unsigned long)heapLbMin, (unsigned long)heapLbMinFree,
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                (unsigned long)esp_get_free_heap_size());
+  Serial.printf("[JIT] rendered %lu skipped %lu syncReads %lu heapMin %lu\n",
+                (unsigned long)statRendered, (unsigned long)statSkipped,
+                (unsigned long)statSyncFallback, (unsigned long)animHeapMin);
+}
 
 // The ACTIVE frame table -- which approved animation the shared engine is
 // streaming. Every animation reuses the same schedule/prefetch machinery
@@ -565,10 +648,20 @@ void applyRageTransform(uint32_t elapsed) {
   float bob = -s * (1.2f + eMix * 4.6f) * intensity * RAGE_MOTION_SCALE;
   float rot = dir * s * eMix * 1.8f * intensity;
   float sq = 1.0f + s * eMix * 0.024f * intensity;
+  // RAGE STABILITY FIX (incidents #1-#5, mechanism PROVEN by the entry probe).
+  // lv_image_set_rotation/scale_x/scale_y put LVGL on the software transform
+  // path. Measured directly on device: each time those setters CHANGED value
+  // LVGL allocated exactly 4,060 B and the largest contiguous block collapsed
+  //     6644 -> 2676        5108 -> 1652        6644 -> 2676
+  // while transform_and_recolor then needs 2,268-2,544 B contiguous
+  // (MAX_BUF_SIZE = 4*320*2 = 2560 B cap, lv_draw_sw_img.c:36). At 1,652 B the
+  // request cannot be met -> LV_ASSERT_MALLOC -> hard wedge.
+  // The entire visual cost of removing this is <=1.8 deg of tilt and <=2.4% of
+  // squash. Not worth repeated hard freezes.
+  // The bob is a plain object-position style update -- it does NOT invoke the
+  // image transform path -- so the positional character motion is preserved.
+  (void)rot; (void)sq;
   lv_obj_set_style_translate_y(sunnySprite, (int32_t)lroundf(bob), 0);
-  lv_image_set_rotation(sunnySprite, (int32_t)lroundf(rot * 10.0f));
-  lv_image_set_scale_x(sunnySprite, (int32_t)lroundf((2.0f - sq) * 256.0f));
-  lv_image_set_scale_y(sunnySprite, (int32_t)lroundf(sq * 256.0f));
 }
 
 // One approved loop just completed -- rebuild the next cycle's schedule, or
@@ -626,14 +719,29 @@ void animTick(lv_timer_t *timer) {
   uint32_t elapsed = (uint32_t)((uint64_t)wall * clockPercent / 100);
   if (currentAnimState == SunnyAnimState::RAGE) applyRageTransform(elapsed);
   if (elapsed >= cycleTotalMs) {
+    // DIAGNOSTIC BUILD -- hard-hang isolation, incidents #1 and #2.
+    // Both hard hangs stopped mid-transmission inside THIS Serial.printf, at a
+    // cycle boundary, with the whole cooperative loop then permanently dead and
+    // no watchdog/panic/reset. Serial is UART0 with tx_buffer_size = 0 (Arduino
+    // default; only setRxBufferSize is called), so uart_write_bytes() blocks on
+    // a portMAX_DELAY semaphore while holding both UART_MUTEX and HSERIAL_MUTEX.
+    // A task blocked on a semaphore yields, so the idle task still feeds the
+    // task watchdog -- which is exactly why neither incident produced one.
+    // This build performs ZERO Serial writes at the cycle boundary. Counters
+    // below still update in RAM. Set to 1 to restore the summary.
+#define ANIM_CYCLE_STATS_SERIAL 0
+#if ANIM_CYCLE_STATS_SERIAL
     static const char *cycleNames[] = {"IDLE", "HB", "GYRATE", "RAGE", "RAIL"};
-    Serial.printf("[ANIM] %s cycle: target %lums actual %lums (%d%%), rendered %lu skipped %lu (%lu%%), render avg %lums max %lums, heap min %lu\n",
+    Serial.printf("[ANIM] %s cycle: target %lums actual %lums (%d%%), rendered %lu skipped %lu (%lu%%), render avg %lums max %lums, syncReads %lu, heap min %lu\n",
                   cycleNames[(int)currentAnimState], (unsigned long)cycleTotalMs, (unsigned long)wall,
                   (int)(cycleTotalMs ? (100UL * cycleTotalMs) / wall : 0),
                   (unsigned long)statRendered, (unsigned long)statSkipped,
                   (unsigned long)(statRendered + statSkipped ? (100 * statSkipped) / (statRendered + statSkipped) : 0),
                   (unsigned long)(statRendered ? statRenderSumMs / statRendered : 0), (unsigned long)statRenderMaxMs,
-                  (unsigned long)animHeapMin);
+                  (unsigned long)statSyncFallback, (unsigned long)animHeapMin);
+#else
+    (void)wall;  // counters keep updating in RAM; nothing is transmitted here
+#endif
     if (!advanceAnimationCycle()) return;  // switched to another animation at this boundary
     cycleStartMs = millis();
     displayedPos = -1;
@@ -644,17 +752,22 @@ void animTick(lv_timer_t *timer) {
   int desired = displayedPos < 0 ? 0 : displayedPos;
   while (desired + 1 < schedCount && schedStart[desired + 1] <= elapsed) desired++;
   if (desired == displayedPos) return;          // current pose still correct
-  if (!prefetchReady || prefetchGenDone != prefetchGen) return;  // next frame still loading (or stale); hold current pose
+  if (!prefetchReady || prefetchGenDone != prefetchGen) {  // next frame still loading (or stale); hold current pose
+    if (jitWaitedFor != desired) { jitWait[(int)currentAnimState]++; jitWaitedFor = desired; }  // SD is the limiter here
+    return;
+  }
   if (prefetchPos < desired && (prefetchOk || prefetchTooBig)) {
     statSkipped += desired - prefetchPos;       // obsolete prefetch -- skip ahead to the clock
     kickPrefetchPos(desired);
     return;
   }
   int showPos = prefetchPos;
+  rbc("09 prefetch-ready pre-memcpy");
   uint32_t t0 = millis();
   if (prefetchOk) {
     memcpy(hbBufDisplay, hbBufPrefetch, prefetchBytes);
   } else if (prefetchTooBig) {
+    statSyncFallback++;  // must stay 0 now that the prefetch buffer holds every frame
     if (readFrameIntoBuffer(schedFrame[showPos], hbBufDisplay, HB_BUF_DISPLAY_SIZE, nullptr) != 1) {
       Serial.println(F("[ANIM] ERROR frame read failed"));
       Serial.println(F("[ANIM] fallback to static Sunny"));
@@ -674,15 +787,43 @@ void animTick(lv_timer_t *timer) {
   lv_obj_set_pos(sunnySprite, SUNNY_BOX_X + f.offX, SUNNY_BOX_TOP + f.offY);
   if (currentAnimState == SunnyAnimState::RAGE)  // keep the runtime-motion pivot at 50%/88% of the BOX
     lv_image_set_pivot(sunnySprite, RAGE_PIVOT_X - f.offX, RAGE_PIVOT_Y - f.offY);
+  rbc("10 pre-lv_refr_now");
   lv_refr_now(nullptr);
+  rbc("11 post-lv_refr_now  FRAME PRESENTED");
+  if (rageTrace > 0) rageTrace--;
   uint32_t dt = millis() - t0;
   statRenderSumMs += dt;
   statRendered++;
   if (dt > statRenderMaxMs) statRenderMaxMs = dt;
   if (displayedPos >= 0 && showPos > displayedPos + 1) statSkipped += showPos - displayedPos - 1;
   displayedPos = showPos;
+  {  // frame-pacing sample: interval between successive VISIBLE frames
+    uint32_t nowMs = millis();
+    if (jitLastPresentMs) {
+      uint32_t iv = nowMs - jitLastPresentMs;
+      int a = (int)currentAnimState;
+      jitHist[a][iv < JIT_BINS ? iv : JIT_BINS - 1]++;
+      jitCount[a]++; jitSum[a] += iv; jitSumSq[a] += (uint64_t)iv * iv;
+      if (iv < jitMin[a]) jitMin[a] = iv;
+      if (iv > jitMax[a]) jitMax[a] = iv;
+    }
+    jitLastPresentMs = nowMs;
+  }
   uint32_t heap = esp_get_free_heap_size();
   if (heap < animHeapMin) animHeapMin = heap;
+  {  // contiguous-block probe -- the metric that actually failed in Incident #3
+    uint32_t lb = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    heapLbLast = lb; heapFreeLast = heap;
+    if (lb < heapLbMin) { heapLbMin = lb; heapLbMinFree = heap; }
+    for (int i = 0; i < 5; i++) {
+      if (!(heapThreshHit & (1 << i)) && lb < HEAP_THRESH[i]) {
+        heapThreshHit |= (1 << i);
+        Serial.printf("[HEAP] largest<%lu lb=%lu free=%lu anim=%d frame=%d\n",
+                      (unsigned long)HEAP_THRESH[i], (unsigned long)lb, (unsigned long)heap,
+                      (int)currentAnimState, schedFrame[showPos]);
+      }
+    }
+  }
   kickPrefetchPos(showPos + 1);
 }
 
@@ -709,7 +850,7 @@ bool beginFrameAnimation(const char *probePath, const char *name, SunnyAnimState
   stopAnimations();
   currentAnimState = state;
   animLoopsDone = 0;
-  statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = 0;
+  statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = statSyncFallback = 0;
   animHeapMin = 0xFFFFFFFF;
   return true;
 }
@@ -717,6 +858,8 @@ bool beginFrameAnimation(const char *probePath, const char *name, SunnyAnimState
 void launchFrameAnimation(const char *name) {
   cycleStartMs = millis();
   displayedPos = -1;
+  jitLastPresentMs = 0;  // never span an animation switch with an interval sample
+  jitWaitedFor = -1;
   Serial.printf("[ANIM] %s start (clock-driven at %d%%, cycle %lums, %d positions), heap before %lu\n",
                 name, clockPercent, (unsigned long)cycleTotalMs, schedCount, (unsigned long)esp_get_free_heap_size());
   kickPrefetchPos(0);
@@ -738,12 +881,18 @@ void startGyrateAnimation() {
 }
 
 void startRageAnimation() {
-  if (!beginFrameAnimation("/sunny/animations/rage/r01.bin", "RAGE", SunnyAnimState::RAGE)) return;
+  rageTrace = 0;  // breadcrumbs OFF for the stability build (set >0 to re-arm)
+  rbc("01 request received");
+  if (!beginFrameAnimation("/sunny/animations/rage/r01.bin", "RAGE", SunnyAnimState::RAGE)) { rageTrace = 0; return; }
+  rbc("02 prev-anim stopped, state=RAGE, buffers ensured");
   setStatusReadout("RAGE", 0x3B82F6, 0xFFFFFF);
+  rbc("03 status readout set");
   rageStep = 0;
   rageCycleInStep = 0;
   buildRageCycle(RAGE_START_FRAME);  // approved fresh-mount behavior: skip the low-energy antic once
+  rbc("04 schedule built");
   launchFrameAnimation("RAGE");
+  rbc("06 first prefetch kicked, timer armed");
 }
 
 void startRailRiderAnimation() {
@@ -784,27 +933,60 @@ void styleChoiceCard(lv_obj_t *card, bool active) {
 // highlighted card is always re-derived from it here, never tracked
 // separately -- so a DARK cold boot shows DARK selected, and the selection
 // stays synchronized however the theme is changed.
+// ---- HOME background themes: DARK and PARTY ----
+//
+// These two are the physically validated modes. Three other backgrounds were
+// built and REJECTED; the history is kept so none of them is attempted again
+// without new information (full record in docs/SUNNY_UI_COMPONENTS.md, and the
+// hard-hang evidence package under scratchpad/frozen-evidence/):
+//
+//   LIGHT  -- 320x240 compiled RGB565 bitmap, 153,600 bytes of Flash. Retired
+//             to recover that space; sunny_home_bg_image is NOT coming back.
+//             Streaming it from microSD was tried first and rejected: LIGHT
+//             became choppy with white redraw artifacts while DARK/PARTY
+//             stayed smooth.
+//   FADE   -- procedural colour wash. Performed acceptably, looked dull.
+//   HYPNO  -- rotating spiral. Tried three ways, all rejected:
+//             * 13-14 concentric lv_arc widgets (outermost 400x400 on a
+//               320x240 panel) -- FROZE the display; even hidden, the resident
+//               arc objects cost 7.6KB and made Headbang/Gyrate/Rage choppy.
+//             * 16 SD-streamed I1 frames at 940ms, then 288x160 at 2200ms --
+//               both still slowed Idle, even with the redraw rate tuned BELOW
+//               the version that had already caused the slowdown.
+//             * static I1 image + 10s palette cycle -- HARD HANG during Rage:
+//               120s of total serial silence, no watchdog, no Guru, no reset.
+//
+// The through-line: on this Display, ANY persistent full-stage background that
+// participates in composition competes with Sunny's own animation. Bounded
+// frame streaming into a reused buffer (the stage/headbang/gyrate/rage system)
+// remains correct and untouched -- that architecture is not the problem.
+//
+// Foreground animation quality wins. Do not reintroduce a full-stage
+// background without a fundamentally cheaper rendering approach.
+enum { THEME_DARK = 0, THEME_PARTY = 1 };
+constexpr int THEME_COUNT = 2;
+lv_obj_t *themeCards[THEME_COUNT] = {};
+
 int currentThemeMode = 0;
 void applyTheme(int mode) {
   currentThemeMode = mode;
-  static const char *names[] = {"LIGHT", "DARK", "PARTY"};
+  static const char *names[] = {"DARK", "PARTY"};
   Serial.printf("[THEME] %s\n", names[mode]);
-  if (backgroundGroup.cards[0]) {
-    backgroundGroup.selected = mode;
-    for (int i = 0; i < 3; i++) styleChoiceCard(backgroundGroup.cards[i], i == mode);
+  if (themeCards[0]) {
+    for (int i = 0; i < THEME_COUNT; i++) styleChoiceCard(themeCards[i], i == mode);
   }
-  if (homeBgImage) {
-    if (mode == 0) lv_obj_clear_flag(homeBgImage, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(homeBgImage, LV_OBJ_FLAG_HIDDEN);
-  }
-  uint32_t bg = mode == 0 ? COL_CREAM : (mode == 1 ? 0x1C1917 : 0x1B1420);
-  uint32_t grad = mode == 2 ? 0x46215C : bg;  // party: subtle purple vertical festival gradient
+
+  // Both themes are static fills -- no timer, no per-tick work, nothing to
+  // start or stop. This is the known-good pre-experiment behaviour.
+  uint32_t bg = (mode == THEME_DARK) ? 0x1C1917 : 0x1B1420;
+  uint32_t grad = (mode == THEME_PARTY) ? 0x46215C : bg;
+
   lv_obj_t *screens[] = {homeScreen, statusScreen, diagScreen, audioScreen};
   for (lv_obj_t *scr : screens) {
     if (!scr) continue;
     lv_obj_set_style_bg_color(scr, lv_color_hex(bg), 0);
     lv_obj_set_style_bg_grad_color(scr, lv_color_hex(grad), 0);
-    lv_obj_set_style_bg_grad_dir(scr, mode == 2 ? LV_GRAD_DIR_VER : LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_bg_grad_dir(scr, mode == THEME_PARTY ? LV_GRAD_DIR_VER : LV_GRAD_DIR_NONE, 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
   }
 }
@@ -833,14 +1015,31 @@ int stageCueIndex = -1;
 void ensureAnimationBuffers() {  // called once the stage buffer is freed
   if (!hbBufDisplay) hbBufDisplay = static_cast<uint8_t *>(malloc(HB_BUF_DISPLAY_SIZE));
   if (!hbBufPrefetch) {
+    // The prefetch buffer MUST be able to hold the largest frame in every
+    // animation (Headbang f13 = 50,892B). Anything smaller silently routes
+    // the biggest frames down the synchronous path in animTick(), which
+    // performs a ~50KB blocking SD read INSIDE the timed presentation
+    // section -- measured at ~38ms, and Headbang hits it on 30% of every
+    // cycle. The former `min(largest - 4096, 46KB)` heuristic predates the
+    // stage buffer (and Gyrate/Rage/Rail): its own commit intended "2x
+    // contiguous 52KB" but clamped to 46KB anyway. Ask for the full size
+    // first; keep the old heuristic purely as a never-worse fallback.
+    // REVERTED to the original safer sizing. The full-size (52,224B) prefetch
+    // buffer did make every frame prefetchable (syncReads 0) but cost ~7KB of
+    // runtime heap margin, and it did NOT improve Headbang throughput because
+    // render and prefetch are still serialized. Restoring the margin matters
+    // more while Rage stability is being re-established.
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     hbPrefetchCap = largest > 20 * 1024 + 4096 ? largest - 4096 : 0;
     if (hbPrefetchCap > 46 * 1024) hbPrefetchCap = 46 * 1024;
     hbBufPrefetch = hbPrefetchCap ? static_cast<uint8_t *>(malloc(hbPrefetchCap)) : nullptr;
   }
-  Serial.printf("[ANIM] frame buffers: display %s, prefetch %s (%uKB), heap %lu\n",
-                hbBufDisplay ? "OK" : "FAILED", hbBufPrefetch ? "OK" : "none",
-                (unsigned)(hbPrefetchCap / 1024), (unsigned long)esp_get_free_heap_size());
+  Serial.printf("[ANIM] frame buffers: display %s (%uB), prefetch %s (%uB), largest frame %uB -> %s, heap %lu\n",
+                hbBufDisplay ? "OK" : "FAILED", (unsigned)HB_BUF_DISPLAY_SIZE,
+                hbBufPrefetch ? "OK" : "none", (unsigned)hbPrefetchCap,
+                (unsigned)LARGEST_ANIM_FRAME_BYTES,
+                hbPrefetchCap >= LARGEST_ANIM_FRAME_BYTES ? "ALL FRAMES PREFETCHABLE" : "SYNC FALLBACK POSSIBLE",
+                (unsigned long)esp_get_free_heap_size());
 }
 
 bool loadStageState(const char *name) {
@@ -1009,9 +1208,9 @@ void buildHomeScreen() {
   lv_obj_remove_style_all(homeScreen);
   lv_obj_set_size(homeScreen, lv_pct(100), lv_pct(100));
 
-  homeBgImage = lv_image_create(homeScreen);
-  lv_image_set_src(homeBgImage, &sunny_home_bg_image);
-  lv_obj_set_pos(homeBgImage, 0, 0);
+  // No background layer on HOME: the retired LIGHT bitmap's slot stays empty
+  // and the screen's themed colour shows directly. See the theme note above
+  // for why nothing replaced it.        // only HYPNO reveals it
 
   lv_obj_t *header = lv_image_create(homeScreen);
   lv_image_set_src(header, &sunny_header_image);
@@ -1217,6 +1416,41 @@ void styleNavCardState(lv_obj_t *base, bool pressed) {
   lv_obj_set_style_pad_left(hl, pressed ? 0 : h, 0);
   lv_obj_set_style_pad_bottom(hl, pressed ? h : 0, 0);
   lv_obj_set_style_pad_right(hl, pressed ? h : 0, 0);
+}
+
+// Derives a darker shade of an existing palette colour. Used for button
+// "risers" and pressed faces so every shade on screen is provably descended
+// from the approved palette -- no new arbitrary greys or invented colours.
+uint32_t darken(uint32_t rgb, uint8_t pct) {
+  uint32_t r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+  r = r * (100 - pct) / 100;
+  g = g * (100 - pct) / 100;
+  b = b * (100 - pct) / 100;
+  return (r << 16) | (g << 8) | b;
+}
+
+// MOMENTARY press feedback -- deliberately a different concept from the
+// PERSISTENT selected state that styleChoiceCard() paints.
+//
+//   applyPressFeedback()  "your finger landed"      -- lasts only while held
+//   styleChoiceCard()     "this is the active one"  -- persists after release
+//
+// The two must not be conflated: a tab has to answer BOTH questions at once
+// ("I registered your touch" and "this category is now active"), so they are
+// expressed through different channels -- press uses travel + a face shift in
+// LV_STATE_PRESSED, selection uses border/background in the default state.
+//
+// LV_STATE_PRESSED is used directly here (unlike makeNavCard, which needed
+// explicit events because its travel lives on PARENT padding). LVGL applies
+// the state automatically to any clickable object, so this stays declarative.
+//
+// The face darkens by 18% as well as travelling: on a resistive 320x240 panel
+// a couple of pixels of movement alone is easy to miss, and a colour shift
+// alone reads as ambiguous. Together they are unmistakable at arm's length.
+void applyPressFeedback(lv_obj_t *obj, uint32_t baseColor, int travel) {
+  lv_obj_set_style_translate_y(obj, travel, LV_STATE_PRESSED);
+  lv_obj_set_style_translate_x(obj, travel / 2, LV_STATE_PRESSED);
+  lv_obj_set_style_bg_color(obj, lv_color_hex(darken(baseColor, 18)), LV_STATE_PRESSED);
 }
 
 lv_obj_t *makeNavCard(lv_obj_t *parent, const char *title, const char *subtitle, lv_event_cb_t onClick) {
@@ -1780,6 +2014,84 @@ void makeCardChoiceRow(lv_obj_t *panel, CardChoiceGroup *group, const char *titl
 // (ComponentShowcase.jsx), re-flowed as a scrollable 320-wide column.
 // All values are LOCAL MOCKS matching the approved defaults -- no body-
 // controller connection yet. ----
+// ---- GLOBAL SPEAKER VOLUME: one value, rendered by every screen ----
+//
+// There is exactly ONE speaker volume in Sunny and the Body owns it. This file
+// stores no authoritative copy: both the STATUS slider and the Audio / Recorder
+// slider are just VIEWS of LinkManager's bodySpeakerVolume(), which only ever
+// holds a value the Body confirmed. Change it on either screen and both agree,
+// because there is nothing to disagree.
+//
+// Traffic discipline: a resistive drag emits a continuous stream of
+// VALUE_CHANGED events, and sending one line per event would flood the same
+// UART0 the console shares -- the exact backpressure that once stalled loop()
+// and broke binary loads (see the Body's speaker root cause #2). So the label
+// tracks the thumb LIVE for responsiveness, but a command is sent only on
+// RELEASE. One line per gesture, not per pixel.
+lv_obj_t *audioVolumeSlider = nullptr, *audioVolumeLabel = nullptr;
+lv_obj_t *statusVolumeSlider = nullptr, *statusVolumeLabel = nullptr;
+bool volumeDragging = false;  // suppresses remote sync while a finger owns the thumb
+
+void syncVolumeControls() {
+  if (volumeDragging) return;  // never yank the thumb out from under the user
+  bool known = bodySpeakerVolumeKnown();
+  int pct = known ? (int)bodySpeakerVolume() : 0;
+  lv_obj_t *sliders[] = {audioVolumeSlider, statusVolumeSlider};
+  lv_obj_t *labels[] = {audioVolumeLabel, statusVolumeLabel};
+  for (int i = 0; i < 2; i++) {
+    if (sliders[i]) lv_slider_set_value(sliders[i], pct, LV_ANIM_OFF);
+    if (labels[i]) {
+      if (known) lv_label_set_text_fmt(labels[i], "%d%%", pct);
+      else lv_label_set_text(labels[i], "--");  // never invent a volume we were not told
+    }
+  }
+}
+
+void volumeSliderChanged(lv_event_t *e) {  // live label only -- no link traffic
+  volumeDragging = true;
+  lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
+  int pct = lv_slider_get_value(slider);
+  if (audioVolumeLabel) lv_label_set_text_fmt(audioVolumeLabel, "%d%%", pct);
+  if (statusVolumeLabel) lv_label_set_text_fmt(statusVolumeLabel, "%d%%", pct);
+  if (audioVolumeSlider && audioVolumeSlider != slider) lv_slider_set_value(audioVolumeSlider, pct, LV_ANIM_OFF);
+  if (statusVolumeSlider && statusVolumeSlider != slider) lv_slider_set_value(statusVolumeSlider, pct, LV_ANIM_OFF);
+}
+
+void volumeSliderReleased(lv_event_t *e) {  // one command per gesture
+  lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
+  volumeDragging = false;
+  sendSpeakerVolumeCommand((uint8_t)lv_slider_get_value(slider));
+  // Deliberately NOT updating the stored value here: the displayed percentage
+  // becomes authoritative only when STATE SPEAKER_VOLUME arrives.
+}
+
+// Builds one "Volume  70%" + slider row. Used verbatim by both screens so they
+// cannot drift apart visually or behaviourally.
+void makeVolumeRow(lv_obj_t *panel, lv_obj_t **sliderOut, lv_obj_t **labelOut) {
+  lv_obj_t *row = lv_obj_create(panel);
+  lv_obj_remove_style_all(row);
+  lv_obj_set_width(row, lv_pct(100));
+  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  makeLabel(row, "Volume", COL_CHARCOAL);
+  *labelOut = makeLabel(row, "--", COL_MUTED);
+
+  lv_obj_t *slider = lv_slider_create(panel);
+  lv_obj_set_width(slider, lv_pct(96));
+  lv_obj_set_height(slider, 14);  // taller than the mock rows: this one is really dragged
+  lv_slider_set_range(slider, 0, 100);
+  lv_obj_set_style_bg_color(slider, lv_color_hex(COL_SUNFLOWER), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(slider, lv_color_hex(COL_ORANGE), LV_PART_KNOB);
+  lv_obj_set_style_pad_all(slider, 6, LV_PART_KNOB);          // bigger physical thumb
+  lv_obj_set_style_bg_color(slider, lv_color_hex(darken(COL_ORANGE, 25)), (uint32_t)LV_PART_KNOB | (uint32_t)LV_STATE_PRESSED);
+  lv_obj_set_ext_click_area(slider, 12);                      // resistive-finger forgiveness
+  lv_obj_add_event_cb(slider, volumeSliderChanged, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(slider, volumeSliderReleased, LV_EVENT_RELEASED, nullptr);
+  *sliderOut = slider;
+}
+
 void buildStatusScreen() {
   lv_obj_t *content = nullptr;
   statusScreen = buildStageScreen(&content);
@@ -1874,6 +2186,13 @@ void buildStatusScreen() {
   lv_bar_set_value(micLevelBar, 0, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(micLevelBar, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
 
+  // SPEAKER: the same global volume the Audio / Recorder tool exposes. Placed
+  // with the other audio controls, above Hardware. Not a second value -- see
+  // syncVolumeControls().
+  lv_obj_t *speaker = makePanel(content);
+  makeLabel(speaker, "Speaker", COL_CHARCOAL);
+  makeVolumeRow(speaker, &statusVolumeSlider, &statusVolumeLabel);
+
   lv_obj_t *hardware = makePanel(content);
   makeLabel(hardware, "Hardware", COL_CHARCOAL);
   // ESP32-S3 row IS the connectivity indicator (ONLINE/OFFLINE via
@@ -1910,6 +2229,93 @@ void applyBrightnessPercent(int pct, bool logIt) {
   }
 }
 
+// A FOCUSED FULL-SCREEN TOOL SHELL -- the counterpart to buildStageScreen().
+//
+//   buildStageScreen()  ROOT screens (HOME/STATUS/DIAG): banner artwork plus
+//                       the three nav hitboxes, present on every root screen
+//   buildToolScreen()   FOCUSED tool screens: the whole 320x240 panel, with
+//                       NO banner and -- critically -- NO nav hitboxes at all
+//
+// The distinction is a safety property, not decoration. buildStageScreen()
+// ends with addNavHitboxes(), which installs three invisible CLICKABLE boxes
+// across the top of the screen. On the Audio screen those sat beneath the
+// content and turned any stray tap near the top edge into an instant jump to
+// HOME or STATUS, losing the user's place mid-recording.
+//
+// This shell simply never creates them. That is the important part: the
+// hitboxes are ABSENT, not hidden or disabled, so no flag can be flipped and
+// no z-order accident can resurrect them. There is nothing invisible left to
+// tap. Root navigation is reachable only by deliberately pressing BACK.
+//
+// Reusable as-is for future focused tools (Visualizer, Debug History, hidden
+// AI tools) -- pass a title and a back handler.
+lv_obj_t *buildToolScreen(const char *title, lv_event_cb_t onBack, lv_obj_t **contentOut) {
+  lv_obj_t *screen = lv_obj_create(nullptr);
+  lv_obj_remove_style_all(screen);
+  lv_obj_set_size(screen, lv_pct(100), lv_pct(100));
+  lv_obj_set_style_bg_color(screen, lv_color_hex(COL_CREAM), 0);
+  lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+
+  // Fixed top bar -- never scrolls away, so BACK is always reachable.
+  lv_obj_t *topBar = lv_obj_create(screen);
+  lv_obj_remove_style_all(topBar);
+  lv_obj_set_pos(topBar, 0, 0);
+  lv_obj_set_size(topBar, 320, TOOL_HEADER_H);
+  lv_obj_set_style_bg_color(topBar, lv_color_hex(COL_PAPER), 0);
+  lv_obj_set_style_bg_opa(topBar, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(topBar, lv_color_hex(COL_SUNFLOWER), 0);
+  lv_obj_set_style_border_opa(topBar, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(topBar, 2, 0);
+  lv_obj_set_style_border_side(topBar, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_clear_flag(topBar, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(topBar, LV_OBJ_FLAG_CLICKABLE);  // decorative -- must not shadow the BACK button
+
+  // BACK: a real button with its own press feedback, parked hard left and
+  // given a wide gap before the title so it is not adjacent to anything else
+  // that could be hit instead.
+  lv_obj_t *back = lv_button_create(topBar);
+  lv_obj_set_pos(back, 6, 5);
+  lv_obj_set_size(back, 92, TOOL_HEADER_H - 12);
+  lv_obj_set_style_radius(back, 9, 0);
+  lv_obj_set_style_bg_color(back, lv_color_hex(COL_CHARCOAL), 0);
+  lv_obj_set_style_shadow_width(back, 0, 0);
+  lv_obj_set_style_border_color(back, lv_color_hex(darken(COL_CHARCOAL, 40)), 0);
+  lv_obj_set_style_border_width(back, 3, 0);
+  lv_obj_set_style_border_side(back, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_width(back, 0, LV_STATE_PRESSED);  // riser collapses under the finger
+  applyPressFeedback(back, COL_CHARCOAL, 2);
+  lv_obj_t *backLabel = lv_label_create(back);
+  lv_label_set_text(backLabel, LV_SYMBOL_LEFT " DIAG");
+  lv_obj_set_style_text_color(backLabel, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_text_font(backLabel, &lv_font_montserrat_12, 0);
+  lv_obj_center(backLabel);
+  if (onBack) lv_obj_add_event_cb(back, onBack, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *titleLabel = lv_label_create(topBar);
+  lv_label_set_text(titleLabel, title);
+  lv_obj_set_style_text_color(titleLabel, lv_color_hex(COL_CHARCOAL), 0);
+  lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_letter_space(titleLabel, 1, 0);
+  lv_obj_align(titleLabel, LV_ALIGN_RIGHT_MID, -10, 0);
+
+  // Content gets every remaining pixel -- 204px tall against the 140px the
+  // root shell left, a ~46% gain that pays for larger touch targets.
+  lv_obj_t *content = lv_obj_create(screen);
+  lv_obj_remove_style_all(content);
+  lv_obj_set_pos(content, 0, TOOL_HEADER_H);
+  lv_obj_set_size(content, 320, 240 - TOOL_HEADER_H);
+  lv_obj_set_style_pad_hor(content, 8, 0);
+  lv_obj_set_style_pad_top(content, 8, 0);
+  lv_obj_set_style_pad_bottom(content, 10, 0);
+  lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(content, 10, 0);
+  lv_obj_set_scroll_dir(content, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_AUTO);
+
+  *contentOut = content;
+  return screen;
+}
+
 // ================= DIAG -> AUDIO LAB (Audio / Recorder) =================
 // A SUB-SCREEN of DIAG, not a fourth nav item: it is built on the same
 // buildStageScreen() shell as HOME/STATUS/DIAG (identical header art, identical
@@ -1933,7 +2339,8 @@ void applyBrightnessPercent(int pct, bool logIt) {
 
 namespace audioui {
 constexpr int PANEL_INNER_W = 284;
-constexpr int BTN_H = 40;
+constexpr int BTN_H = 52;      // transport controls -- enlarged with the space the shell no longer takes
+constexpr int BTN_H_SMALL = 42;  // secondary actions (selected-file row)
 constexpr uint32_t COL_REC_RED = 0xE5534B;  // same red the HEADBANG mode button uses
 
 // Widgets that need refreshing when state changes. Held rather than re-built so
@@ -1949,6 +2356,9 @@ lv_obj_t *categoryTabs[2] = {nullptr, nullptr};
 lv_obj_t *libraryList = nullptr;
 lv_obj_t *fxCards[AUDIO_FX_COUNT] = {};
 lv_obj_t *confirmOverlay = nullptr;
+lv_obj_t *selectedActionsRow = nullptr;
+lv_obj_t *selectedEditRow = nullptr;
+lv_obj_t *fxNotConnectedLabel = nullptr;
 
 void refreshAll();
 
@@ -1965,13 +2375,28 @@ lv_obj_t *makeRow(lv_obj_t *parent, lv_flex_align_t justify) {
   return row;
 }
 
+// Every Audio button is a PHYSICAL control: it stands on a darker riser
+// (a bottom-side border derived from its own colour) which COLLAPSES the
+// instant it is pressed, while the face travels down-right and darkens. Same
+// tactile vocabulary makeNavCard() established, expressed with LV_STATE_PRESSED
+// because lv_button carries state natively.
+//
+// Momentary only -- this says "your press registered", never "the action
+// succeeded". The Body decides the latter, and the transport state on screen
+// still changes only when STATE RECORD arrives. A refused command therefore
+// gives an honest press animation and no state change.
 lv_obj_t *makeAudioButton(lv_obj_t *parent, const char *text, int width, uint32_t bg, uint32_t fg,
-                          lv_event_cb_t cb, void *userData) {
+                          lv_event_cb_t cb, void *userData, int height = BTN_H) {
   lv_obj_t *button = lv_button_create(parent);
-  lv_obj_set_size(button, width, BTN_H);
+  lv_obj_set_size(button, width, height);
   lv_obj_set_style_radius(button, 10, 0);
   lv_obj_set_style_bg_color(button, lv_color_hex(bg), 0);
   lv_obj_set_style_shadow_width(button, 0, 0);
+  lv_obj_set_style_border_color(button, lv_color_hex(darken(bg, 42)), 0);
+  lv_obj_set_style_border_width(button, 4, 0);
+  lv_obj_set_style_border_side(button, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_width(button, 0, LV_STATE_PRESSED);  // riser collapses
+  applyPressFeedback(button, bg, 3);
   lv_obj_t *label = lv_label_create(button);
   lv_label_set_text(label, text);
   lv_obj_set_style_text_color(label, lv_color_hex(fg), 0);
@@ -2042,7 +2467,15 @@ void rebuildLibraryList() {
   AudioCategory category = audioSelectedCategory();
   int count = audioLibraryCount(category);
   if (count == 0) {
-    makeLabel(libraryList, "No files.", COL_MUTED);
+    // Honest empty state. There is no microSD library backend yet, so there
+    // are genuinely no files -- say so rather than showing rows that cannot
+    // play. Wording is per-category so it reads as a real state, not an error.
+    lv_obj_t *empty = makeLabel(libraryList,
+                                category == AudioCategory::SONGS ? "No saved songs" : "No saved recordings yet",
+                                COL_MUTED);
+    lv_obj_set_style_text_font(empty, &lv_font_montserrat_12, 0);
+    lv_obj_t *hint = makeLabel(libraryList, "Library arrives with microSD support.", COL_MUTED);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, 0);
     return;
   }
   for (int i = 0; i < count; i++) {
@@ -2051,7 +2484,7 @@ void rebuildLibraryList() {
     lv_obj_t *rowCard = lv_obj_create(libraryList);
     lv_obj_remove_style_all(rowCard);
     lv_obj_set_width(rowCard, lv_pct(100));
-    lv_obj_set_height(rowCard, 34);
+    lv_obj_set_height(rowCard, 42);
     lv_obj_set_style_radius(rowCard, 8, 0);
     lv_obj_set_style_pad_hor(rowCard, 8, 0);
     lv_obj_set_flex_flow(rowCard, LV_FLEX_FLOW_ROW);
@@ -2060,6 +2493,7 @@ void rebuildLibraryList() {
     lv_obj_add_flag(rowCard, LV_OBJ_FLAG_CLICKABLE);
     // Identical selected-state language to the LED-mode / background cards.
     styleChoiceCard(rowCard, i == audioSelectedIndex());
+    applyPressFeedback(rowCard, COL_CREAM, 2);  // lighter than the transport controls, still unmistakable
     lv_obj_t *name = makeLabel(rowCard, entry->name, COL_CHARCOAL);
     lv_obj_set_style_text_font(name, &lv_font_montserrat_12, 0);
     char duration[12];
@@ -2082,12 +2516,20 @@ void rebuildLibraryList() {
 // out of sync with AudioUiState no matter which control caused the change.
 void refreshAll() {
   AudioTransport state = audioTransportState();
-  uint32_t chipColor = COL_GREEN;
-  if (state == AudioTransport::RECORDING) chipColor = COL_REC_RED;
-  else if (state == AudioTransport::PLAYING) chipColor = COL_SUNFLOWER;
-  else if (state == AudioTransport::STOPPED) chipColor = COL_MUTED;
+  // Until the Body has actually told us a recorder state, say so. Showing a
+  // confident READY we were never given is the same false-readiness the
+  // hardware rows already refuse to print -- and here it would be worse,
+  // because READY invites the user to press RECORD on a dead link.
+  bool known = audioTransportKnown();
+  uint32_t chipColor = COL_MUTED;
+  if (known) {
+    chipColor = COL_GREEN;
+    if (state == AudioTransport::RECORDING) chipColor = COL_REC_RED;
+    else if (state == AudioTransport::PLAYING) chipColor = COL_SUNFLOWER;
+    else if (state == AudioTransport::STOPPED) chipColor = COL_MUTED;
+  }
   if (stateChip) lv_obj_set_style_bg_color(stateChip, lv_color_hex(chipColor), 0);
-  if (stateChipLabel) lv_label_set_text(stateChipLabel, audioTransportName());
+  if (stateChipLabel) lv_label_set_text(stateChipLabel, known ? audioTransportName() : "NO LINK");
 
   if (elapsedLabel) {
     char buffer[12];
@@ -2110,9 +2552,20 @@ void refreshAll() {
   for (int i = 0; i < 2; i++)
     if (categoryTabs[i]) styleChoiceCard(categoryTabs[i], i == (int)audioSelectedCategory());
 
+  const AudioFileEntry *file = audioSelectedFile();
   if (selectedNameLabel) {
-    const AudioFileEntry *file = audioSelectedFile();
-    lv_label_set_text(selectedNameLabel, file ? file->name : "Nothing selected");
+    lv_label_set_text(selectedNameLabel, file ? file->name : "No file selected");
+  }
+  // With an empty library these act on nothing, so they are HIDDEN rather than
+  // left looking pressable. A control that visibly does nothing when tapped
+  // teaches the user to distrust the whole screen.
+  if (selectedActionsRow) {
+    if (file) lv_obj_clear_flag(selectedActionsRow, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(selectedActionsRow, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (selectedEditRow) {
+    if (file) lv_obj_clear_flag(selectedEditRow, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(selectedEditRow, LV_OBJ_FLAG_HIDDEN);
   }
 
   for (int i = 0; i < AUDIO_FX_COUNT; i++)
@@ -2124,17 +2577,12 @@ void refreshAll() {
 void buildHeaderPanel(lv_obj_t *content) {
   lv_obj_t *panel = makePanel(content);
 
-  lv_obj_t *back = makeLabel(panel, "< DIAG", COL_MUTED);
-  lv_obj_set_style_text_font(back, &lv_font_montserrat_12, 0);
-  lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_ext_click_area(back, 10);  // small glyph, generous target
-  lv_obj_add_event_cb(back, [](lv_event_t *) {
-    logNavTouch("AUDIO BACK");
-    showDiagScreen();
-  }, LV_EVENT_CLICKED, nullptr);
-
+  // BACK and the screen title now live in buildToolScreen()'s fixed top bar,
+  // so this panel no longer carries its own. Keeping a second back control
+  // here would also mean two things doing one job, in a screen whose whole
+  // purpose was to remove accidental-exit paths.
   lv_obj_t *titleRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
-  makeLabel(titleRow, "AUDIO LAB", COL_CHARCOAL);
+  makeLabel(titleRow, "STATE", COL_MUTED);
 
   stateChip = lv_obj_create(titleRow);
   lv_obj_remove_style_all(stateChip);
@@ -2166,22 +2614,23 @@ void buildRecorderPanel(lv_obj_t *content) {
   lv_obj_t *panel = makePanel(content);
   makeLabel(panel, "RECORDER", COL_MUTED);
 
+  // These three are now REAL: they request an action from the Body and change
+  // nothing locally. The displayed state changes only when the Body answers
+  // with STATE RECORD -- so a refusal (record start while the speaker plays,
+  // record play while recording) can never leave a false RECORDING/PLAYING on
+  // screen. See LinkManager.h's RECORD protocol note.
   lv_obj_t *row = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
   makeAudioButton(row, LV_SYMBOL_STOP " STOP", 90, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO STOP");
-    if (audioTransportState() == AudioTransport::RECORDING) recordStop(millis());
-    else stopPlayback();
-    refreshAll();
+    sendRecordCommand("STOP");
   }, nullptr);
   makeAudioButton(row, "REC", 90, COL_REC_RED, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO RECORD");
-    recordStart(millis());
-    refreshAll();
+    sendRecordCommand("START");
   }, nullptr);
   makeAudioButton(row, LV_SYMBOL_PLAY " PLAY", 90, COL_GREEN, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO PLAY");
-    playSelected(millis());
-    refreshAll();
+    sendRecordCommand("PLAY");
   }, nullptr);
 
   lv_obj_t *loopRow = makeRow(panel, LV_FLEX_ALIGN_CENTER);
@@ -2194,6 +2643,21 @@ void buildRecorderPanel(lv_obj_t *content) {
   loopButtonLabel = lv_obj_get_child(loopButton, 0);
 }
 
+// Drives the Body's EXISTING authoritative volume ladder -- the same value
+// that already scales 'record play' and WAV playback. Not a display-side gain,
+// and deliberately not a second volume system (see LinkManager.h).
+//
+// [-] and [+] send UP/DOWN and change nothing locally; the percentage shown is
+// whatever the Body reports it actually applied, so hitting an end-stop simply
+// shows the same value again rather than a number that drifted out of sync.
+void buildVolumePanel(lv_obj_t *content) {
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "SPEAKER VOLUME", COL_MUTED);
+
+  // Identical control to the one on STATUS -- same builder, same shared state.
+  makeVolumeRow(panel, &audioVolumeSlider, &audioVolumeLabel);
+}
+
 void buildLibraryPanel(lv_obj_t *content) {
   lv_obj_t *panel = makePanel(content);
   makeLabel(panel, "AUDIO LIBRARY", COL_MUTED);
@@ -2203,11 +2667,16 @@ void buildLibraryPanel(lv_obj_t *content) {
   for (int i = 0; i < 2; i++) {
     lv_obj_t *tab = lv_obj_create(tabs);
     lv_obj_remove_style_all(tab);
-    lv_obj_set_size(tab, 139, 32);
+    lv_obj_set_size(tab, 139, 44);
     lv_obj_set_style_radius(tab, 10, 0);
     lv_obj_clear_flag(tab, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(tab, LV_OBJ_FLAG_CLICKABLE);
+    // TWO separate signals: styleChoiceCard() paints the PERSISTENT "this
+    // category is active" state, applyPressFeedback() adds the MOMENTARY
+    // "I felt that" while held. A tab must answer both questions at once.
     styleChoiceCard(tab, i == (int)audioSelectedCategory());
+    applyPressFeedback(tab, COL_CREAM, 2);
+    lv_obj_set_ext_click_area(tab, 3);
     lv_obj_t *label = lv_label_create(tab);
     lv_label_set_text(label, tabNames[i]);
     lv_obj_set_style_text_color(label, lv_color_hex(COL_CHARCOAL), 0);
@@ -2242,23 +2711,25 @@ void buildSelectedPanel(lv_obj_t *content) {
   lv_obj_set_width(selectedNameLabel, lv_pct(100));
 
   lv_obj_t *row = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  // The library list is still mock (no SD backend yet), but PLAY/STOP here
+  // operate the SAME real Body recorder as the RECORDER panel rather than
+  // pretending to play a file that does not exist on this board.
   makeAudioButton(row, "PLAY", 90, COL_GREEN, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO SEL PLAY");
-    playSelected(millis());
-    refreshAll();
-  }, nullptr);
+    sendRecordCommand("PLAY");
+  }, nullptr, BTN_H_SMALL);
   makeAudioButton(row, "STOP", 90, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO SEL STOP");
-    stopPlayback();
-    refreshAll();
-  }, nullptr);
+    sendRecordCommand("STOP");
+  }, nullptr, BTN_H_SMALL);
   makeAudioButton(row, "LOOP", 90, COL_SUNFLOWER, COL_CHARCOAL, [](lv_event_t *) {
     logNavTouch("AUDIO SEL LOOP");
     setLoop(!audioLoopEnabled());
     refreshAll();
-  }, nullptr);
+  }, nullptr, BTN_H_SMALL);
 
   lv_obj_t *editRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  selectedEditRow = editRow;
   makeAudioButton(editRow, "RENAME", 139, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO RENAME");
     const AudioFileEntry *file = audioSelectedFile();
@@ -2276,7 +2747,7 @@ void buildSelectedPanel(lv_obj_t *content) {
       rebuildLibraryList();
       refreshAll();
     });
-  }, nullptr);
+  }, nullptr, BTN_H_SMALL);
   makeAudioButton(editRow, "DELETE", 139, COL_REC_RED, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO DELETE");
     const AudioFileEntry *file = audioSelectedFile();
@@ -2289,25 +2760,32 @@ void buildSelectedPanel(lv_obj_t *content) {
       rebuildLibraryList();
       refreshAll();
     });
-  }, nullptr);
+  }, nullptr, BTN_H_SMALL);
 }
 
 void buildFxPanel(lv_obj_t *content) {
   lv_obj_t *panel = makePanel(content);
   makeLabel(panel, "PLAYBACK FX", COL_MUTED);
-  // UI scaffolding only -- no DSP exists anywhere in this project. Selecting a
-  // mode changes the highlighted card and nothing else, deliberately.
+  // Scaffolding stays visible (it is next on the roadmap) but must not imply it
+  // does something. Selecting a mode changes the highlight and nothing else --
+  // no DSP exists anywhere in this project -- so the UI says so plainly.
+  fxNotConnectedLabel = makeLabel(panel, "Not connected yet", COL_MUTED);
+  lv_obj_set_style_text_font(fxNotConnectedLabel, &lv_font_montserrat_10, 0);
   for (int row = 0; row < 2; row++) {
     lv_obj_t *fxRow = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
     for (int col = 0; col < 3; col++) {
       int index = row * 3 + col;
       lv_obj_t *card = lv_obj_create(fxRow);
       lv_obj_remove_style_all(card);
-      lv_obj_set_size(card, 90, 32);
+      lv_obj_set_size(card, 90, 40);
       lv_obj_set_style_radius(card, 10, 0);
       lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
       lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+      // Same two-channel treatment as the tabs: persistent active mode via
+      // styleChoiceCard(), momentary touch acknowledgement via press feedback.
       styleChoiceCard(card, index == (int)audioPlaybackFx());
+      applyPressFeedback(card, COL_CREAM, 2);
+      lv_obj_set_ext_click_area(card, 2);
       lv_obj_t *label = lv_label_create(card);
       lv_label_set_text(label, audioFxName((PlaybackFx)index));
       lv_obj_set_style_text_color(label, lv_color_hex(COL_CHARCOAL), 0);
@@ -2355,14 +2833,31 @@ void buildDiagnosticsPanel(lv_obj_t *content) {
 
 // Drives the elapsed timer. Only touches widgets while the Audio screen is the
 // loaded screen, so it costs nothing on HOME/STATUS/DIAG.
+// Maps the Body's wire word to our enum. Unknown words deliberately fall to
+// READY rather than guessing -- but audioTransportKnown() stays false until a
+// real value arrives, so the UI can tell "not told yet" from "genuinely ready".
+AudioTransport transportFromBody(const char *name) {
+  if (strcmp(name, "RECORDING") == 0) return AudioTransport::RECORDING;
+  if (strcmp(name, "PLAYING") == 0) return AudioTransport::PLAYING;
+  if (strcmp(name, "STOPPED") == 0) return AudioTransport::STOPPED;
+  return AudioTransport::READY;
+}
+
 void audioTick(lv_timer_t *) {
   if (!audioScreen || lv_screen_active() != audioScreen) return;
-  AudioTransport state = audioTransportState();
-  if (state != AudioTransport::RECORDING && state != AudioTransport::PLAYING) return;
-  // The Body's recorder auto-stops at its buffer ceiling; mirror that here so
-  // the mock cannot show a recording longer than the hardware could hold.
-  if (state == AudioTransport::RECORDING && audioElapsedSeconds(millis()) >= AUDIO_RECORD_MAX_SECONDS) {
-    recordStop(millis());
+
+  // Pull the Body's authoritative recorder state every tick. This is what
+  // makes the screen correct regardless of WHO acted -- a touchscreen tap, a
+  // 'record start' typed at the Body's console, or the recorder auto-stopping
+  // at its 30s ceiling all arrive the same way. No local timer, no assumption
+  // that a tap succeeded.
+  if (bodyRecordStateKnown()) {
+    applyBodyTransport(transportFromBody(bodyRecordState()), bodyRecordSeconds());
+  }
+  if (consumeRecordRefused()) {
+    // One-shot notice. The true state arrives separately, so this only tells
+    // the user their tap was declined -- it never decides what the recorder is.
+    Serial.println(F("[AUDIO] Body refused the last recorder command"));
   }
   refreshAll();
 }
@@ -2370,16 +2865,26 @@ void audioTick(lv_timer_t *) {
 
 void buildAudioScreen() {
   lv_obj_t *content = nullptr;
-  audioScreen = buildStageScreen(&content);
+  // FOCUSED TOOL SHELL, not the root stage shell. buildStageScreen() would
+  // install the three invisible nav hitboxes across the top of this screen,
+  // where a stray tap during a recording jumped straight to HOME. This shell
+  // never creates them at all -- see buildToolScreen()'s comment.
+  audioScreen = buildToolScreen("AUDIO / RECORDER", [](lv_event_t *) {
+    logNavTouch("AUDIO BACK");
+    showDiagScreen();
+  }, &content);
   refreshLibrary();
   audioui::buildHeaderPanel(content);
   audioui::buildRecorderPanel(content);
+  audioui::buildVolumePanel(content);
   audioui::buildLibraryPanel(content);
   audioui::buildSelectedPanel(content);
   audioui::buildFxPanel(content);
   audioui::buildDiagnosticsPanel(content);
   audioui::refreshAll();
-  addNavSelectionOverlay(audioScreen, 2);  // DIAG stays lit -- this is a DIAG sub-screen, not a 4th nav item
+  // No addNavSelectionOverlay() here: that patches the banner's underglow
+  // bars, and this screen has no banner. DIAG remains conceptually the parent
+  // (BACK returns there); it simply is not drawn while the tool is open.
   lv_timer_create(audioui::audioTick, 250, nullptr);
 }
 
@@ -2388,6 +2893,8 @@ void showAudioScreen() {
   stopAnimations();  // same discipline as STATUS/DIAG -- no invisible SD frame activity behind other screens
   audioui::closeConfirmOverlay();
   audioui::refreshAll();
+  sendRecordCommand("STATUS");  // refresh from real Body state on open, exactly as showStatusScreen() does with GET_STATUS
+  sendLinkGetStatus();          // carries SPEAKER_VOLUME too, so the volume readout is real on open
   lv_screen_load(audioScreen);
 }
 
@@ -2398,9 +2905,50 @@ void buildDiagScreen() {
   lv_obj_t *display = makePanel(content);
   makeLabel(display, "Display", COL_CHARCOAL);
   makeLabel(display, "BACKGROUND", COL_MUTED);
-  static const char *bgTitles[3] = {"Light", "Dark", "Party"};
-  static const char *bgCaptions[3] = {"The classic cream.", "Easy on the eyes.", "Festival glow."};
-  makeCardChoiceRow(display, &backgroundGroup, bgTitles, bgCaptions, currentThemeMode);
+  // FOUR modes now, laid out 2x2 rather than squeezed into one row: at 320px
+  // wide, four side-by-side cards would be ~70px each, below a comfortable
+  // target on a resistive panel. Two rows of two keeps each card the same
+  // 139px width already validated for the Audio screen's category tabs.
+  //
+  // Hand-built rather than routed through makeCardChoiceRow(), which is
+  // hard-wired to exactly three cards and is still used elsewhere -- widening
+  // it would have touched a path this task must not disturb. Selection state
+  // reuses styleChoiceCard() and press feedback reuses applyPressFeedback(),
+  // so the visual language is identical to every other choice control.
+  static const char *themeTitles[THEME_COUNT] = {"Dark", "Party"};
+  static const char *themeCaptions[THEME_COUNT] = {"Easy on the eyes.", "Festival glow."};
+  for (int row = 0; row < 1; row++) {
+    lv_obj_t *themeRow = lv_obj_create(display);
+    lv_obj_remove_style_all(themeRow);
+    lv_obj_set_width(themeRow, lv_pct(100));
+    lv_obj_set_height(themeRow, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(themeRow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(themeRow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(themeRow, LV_OBJ_FLAG_SCROLLABLE);
+    for (int col = 0; col < 2; col++) {
+      int index = row * 2 + col;
+      lv_obj_t *card = lv_obj_create(themeRow);
+      lv_obj_remove_style_all(card);
+      lv_obj_set_size(card, 139, 46);
+      lv_obj_set_style_radius(card, 10, 0);
+      lv_obj_set_style_pad_all(card, 6, 0);
+      lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+      lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+      styleChoiceCard(card, index == currentThemeMode);   // PERSISTENT selection
+      applyPressFeedback(card, COL_CREAM, 2);             // MOMENTARY touch feedback
+      lv_obj_set_ext_click_area(card, 3);
+      lv_obj_t *t = makeLabel(card, themeTitles[index], COL_CHARCOAL);
+      lv_obj_set_style_text_font(t, &lv_font_montserrat_12, 0);
+      lv_obj_t *c = makeLabel(card, themeCaptions[index], COL_MUTED);
+      lv_obj_set_style_text_font(c, &lv_font_montserrat_10, 0);
+      themeCards[index] = card;
+      lv_obj_add_event_cb(card, [](lv_event_t *e) {
+        logNavTouch("DIAG THEME");
+        applyTheme((int)(intptr_t)lv_event_get_user_data(e));  // applyTheme owns all selection styling
+      }, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+    }
+  }
 
   // --- Display Brightness: live backlight PWM control (10-100%), styled
   // like the existing slider rows; the page already scrolls, so it sits
@@ -2722,9 +3270,15 @@ void setup() {
   // quality. Kept permanent and concise, matching the [STAGE] line above.
   Serial.printf("[SCREENS] built 4; heap %lu, largest %u\n", (unsigned long)esp_get_free_heap_size(),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  jitReset();                // jitMin[] must start at UINT32_MAX, not the zero-init default
   randomSeed(esp_random());  // headbang reps (5-10) + auto-cycle loop counts (2-10)
-  applyTheme(1);             // DARK is the default boot theme (user-approved); Home's first frame is already dark
+  applyTheme(THEME_DARK);    // DARK is the default boot theme (user-approved); Home's first frame is already dark
   lv_timer_create(autoCycleTick, 500, nullptr);  // approved idle auto-cycle inactivity watcher
+  // Renders the ONE Body-confirmed volume into whichever volume controls exist.
+  // Global (not per-screen) so STATUS and Audio are already correct the moment
+  // either is opened, and so a 'speaker +' typed at the Body's console moves
+  // both sliders exactly like a touchscreen drag would.
+  lv_timer_create([](lv_timer_t *) { syncVolumeControls(); }, 300, nullptr);
   showLoadingScreen();
 #endif
 
@@ -2772,7 +3326,12 @@ void loop() {
         swayStartMs = millis() - AUTO_IDLE_SWAY_MS - 1;
         Serial.println(F("[AUTO] dev fast-forward: sway timer expired"));
       }
-      else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu\n", (unsigned long)esp_get_free_heap_size());
+      else if (line == "SFX JITTER") jitReport();
+      else if (line == "SFX JRESET") { jitReset(); statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = statSyncFallback = 0; animHeapMin = 0xFFFFFFFF; Serial.println(F("[JIT] reset")); }
+      else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu largest %lu minEver %lu\n",
+                                                 (unsigned long)esp_get_free_heap_size(),
+                                                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                                                 (unsigned long)esp_get_minimum_free_heap_size());
       // PLANNED body-link dev triggers (V1.2.6, not yet wired) -- transport-only, no hardware manipulation
       else if (line == "SFX LINK PING") sendLinkPing();
       else if (line == "SFX LINK STATUS") sendLinkGetStatus();

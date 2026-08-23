@@ -69,6 +69,15 @@ void updateMicRecorder(unsigned long nowMs);
 // 'record status': state, captured duration, and remaining capacity.
 void printMicRecorderStatus();
 
+// Read-only accessors for the Body<->Display link (LinkManager.cpp). They
+// report, never command -- nothing here can change recorder behaviour, so the
+// physically validated capture path is untouched by having a second observer.
+// While recording this returns the live elapsed capture; once stopped it holds
+// the final captured length, so the touchscreen shows a real figure rather
+// than counting locally and hoping it matches.
+uint32_t micRecordedSeconds();
+bool micHaveRecording();
+
 // --- Playback: 'record play [gain]' ---
 
 // Plays the most recent capture (from EITHER 'record stop' or the legacy

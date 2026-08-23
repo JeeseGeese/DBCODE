@@ -98,6 +98,23 @@
 //     of existing boot diagnostics finish -- see the diagnostic-
 //     architecture audit. They matter for STATUS -> Hardware and for
 //     detecting a runtime body reset while the display stays powered.)
+//   RECORD START | RECORD STOP | RECORD PLAY | RECORD STATUS
+//                                 -> STATE RECORD <READY|RECORDING|PLAYING|STOPPED>
+//                                    STATE RECORD_SECS <n>
+//                                    (or ERR RECORD REFUSED, followed by the
+//                                     TRUE state, if the Body declined)
+//     (Operates the Body's physically validated Record/Playback V1 --
+//     MicRecorder.h -- rather than any recorder on this board. The BODY IS
+//     AUTHORITATIVE: this display never decides it is recording, it is told.
+//     Every command is answered with the real state whether it succeeded or
+//     not, so a refusal (e.g. 'record start' while the speaker is playing,
+//     'record play' while recording) self-corrects the UI instead of leaving
+//     it showing something that never happened. Body also pushes STATE RECORD
+//     unsolicited on any change, so a capture started from the Body's serial
+//     console, or an auto-stop at its 30s buffer ceiling, updates the
+//     touchscreen exactly like a physical button already does for Body
+//     Lights. RECORD_SECS is the Body's real captured length in seconds --
+//     the touchscreen timer shows that, not a locally guessed clock.)
 //   (invalid request)             -> ERR <reason>
 
 // One-time announce + initial GET_STATUS attempt. Call once from
@@ -222,4 +239,45 @@ bool bodyBootCompleteKnown();
 // Last-known full raw status line verbatim after "STATUS " (e.g.
 // "BODY_LIGHTS=1 LED_MODE=RAINBOW_FLOW MUTED=0 AUDIO_MODE=0
 // BRIGHTNESS=62 MIC_SENSITIVITY=50"). Empty if never received.
+// --- Recorder (Body Record/Playback V1) ---
+// Sends "RECORD START|STOP|PLAY|STATUS". Like every other command here, this
+// does NOT optimistically update the accessors below -- the UI must wait for
+// the Body's STATE reply, because the Body is authoritative.
+void sendRecordCommand(const char *action);
+
+// The Body's last CONFIRMED recorder state: "READY", "RECORDING", "PLAYING"
+// or "STOPPED". Only meaningful when bodyRecordStateKnown() is true; before
+// that the UI must show an unknown/placeholder value, never a guessed one.
+const char *bodyRecordState();
+bool bodyRecordStateKnown();
+
+// The Body's real captured length in seconds (live while recording).
+uint32_t bodyRecordSeconds();
+
+// True once if the Body refused the most recent recorder command. Reading it
+// CLEARS it -- it is a one-shot edge for showing a transient UI notice, not a
+// sticky state (the authoritative state arrives separately as STATE RECORD).
+bool consumeRecordRefused();
+
+// --- Speaker volume: ONE global authoritative value ---
+//   SPEAKER_VOLUME <0-100>  ->  STATE SPEAKER_VOLUME <actual>
+//
+// The Body owns the single speaker volume (SpeakerTest.cpp's
+// speakerVolumePercent) and every playback path scales by it -- 'record play',
+// WAV/BenchAudio, and future SD songs. There is NO separate Audio-screen
+// volume, STATUS volume, or recorder volume: both touchscreen controls send to
+// this one command and BOTH render from bodySpeakerVolume() below, so changing
+// it on either screen updates the other with no second source of truth.
+//
+// The Body clamps and answers with what it actually applied, so a rejected or
+// clamped request can never leave either slider showing a value that is not
+// real. 0 is a valid value -- it mutes without disturbing playback state.
+void sendSpeakerVolumeCommand(uint8_t percent);
+
+// The Body's last CONFIRMED speaker volume percentage -- the ONE value every
+// on-screen volume control renders from. Only meaningful when
+// bodySpeakerVolumeKnown() is true.
+uint8_t bodySpeakerVolume();
+bool bodySpeakerVolumeKnown();
+
 const char *lastBodyStatus();

@@ -3,3 +3,10 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Local Wi-Fi/OTA credentials -- NEVER commit. Copy include/secrets.h.example
+# to include/secrets.h and fill in local values. See docs/OTA_WORKFLOW.md.
+include/secrets.h
+
+# generated dependency tree for the asset converters
+assets/reference/node_modules/

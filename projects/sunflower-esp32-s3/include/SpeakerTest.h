@@ -144,6 +144,14 @@ void speakerVolumeDown();
 // a rejection message (listing the supported values) for any other
 // percent -- never rounds or clamps to the nearest supported step.
 bool setSpeakerVolumePercent(uint8_t percent);
+// The CURRENT authoritative speaker volume as a percentage (one of the
+// SPEAKER_VOLUME_STEPS_FRACTION ladder values). Read-only -- added so the
+// Body<->Display link can report the real applied volume rather than the
+// touchscreen tracking a shadow copy that could drift from it. This is the
+// SAME value every normal-use playback path already scales by (tones,
+// speechtest/musictest, PCM clips -- so both 'record play' and WAV playback),
+// NOT a new or recorder-specific gain.
+uint8_t getSpeakerVolumePercent();
 // 'speaker h': prints this bench's own command list (distinct from the
 // general 'h'/printHelp()).
 void printSpeakerBenchHelp();

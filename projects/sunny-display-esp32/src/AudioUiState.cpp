@@ -9,6 +9,8 @@ AudioFileEntry recordings[AUDIO_LIBRARY_CAPACITY];
 int songCount = 0;
 int recordingCount = 0;
 
+AudioLibraryProvider libraryProvider = nullptr;  // set by main.cpp's SD scanner
+
 AudioCategory selectedCategory = AudioCategory::SONGS;
 // One remembered selection PER CATEGORY, so switching SONGS <-> RECORDINGS and
 // back does not silently lose what was highlighted -- the tab behaves the way
@@ -50,10 +52,19 @@ void clampSelection(AudioCategory c) {
 }
 }  // namespace
 
+void setAudioLibraryProvider(AudioLibraryProvider provider) { libraryProvider = provider; }
+
+bool audioLibraryAdd(AudioCategory category, const char *name, uint16_t durationSec) {
+  if (*countFor(category) >= AUDIO_LIBRARY_CAPACITY) return false;
+  addEntry(category, name, durationSec);
+  return true;
+}
+
 void refreshLibrary() {
   songCount = 0;
   recordingCount = 0;
-  // Deliberately EMPTY until the microSD Audio Library backend exists.
+  // The microSD backend now fills SONGS through the registered provider.
+  // Everything below still holds: no mock rows, ever.
   //
   // This previously installed mock rows (Deep_Cut_001.wav and friends). They
   // were removed because they were dishonest on real hardware: they looked
@@ -68,6 +79,7 @@ void refreshLibrary() {
   // Note the current PSRAM recording deliberately gets no row either: the Body
   // does not name it, and inventing a filename here would be the same lie in
   // smaller form. It is reachable through the real RECORD/STOP/PLAY transport.
+  if (libraryProvider) libraryProvider();
   clampSelection(AudioCategory::SONGS);
   clampSelection(AudioCategory::RECORDINGS);
 }

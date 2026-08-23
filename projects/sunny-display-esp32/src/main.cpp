@@ -3384,6 +3384,55 @@ void exitOtaMode() {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// microSD Audio Library backend (V1). Registered with AudioUiState, which stays
+// hardware-free; this is the only place that touches SD for the library.
+//
+// Reads ONLY the 44-byte WAV header per file to derive duration. A single song
+// is ~2.8 MB against a ~200 KB heap, so payload is NEVER loaded here -- the UI
+// lists files, it does not open audio.
+constexpr char AUDIO_SONGS_DIR[] = "/sunny/audio/songs";
+
+uint16_t wavDurationSeconds(File &f) {
+  uint8_t h[44];
+  if (f.size() < 44) return 0;
+  if (f.read(h, 44) != 44) return 0;
+  if (memcmp(h, "RIFF", 4) != 0 || memcmp(h + 8, "WAVE", 4) != 0) return 0;  // not a RIFF/WAVE
+  uint32_t byteRate = (uint32_t)h[28] | ((uint32_t)h[29] << 8) | ((uint32_t)h[30] << 16) | ((uint32_t)h[31] << 24);
+  uint32_t dataSize = (uint32_t)h[40] | ((uint32_t)h[41] << 8) | ((uint32_t)h[42] << 16) | ((uint32_t)h[43] << 24);
+  if (byteRate == 0) return 0;
+  uint32_t secs = dataSize / byteRate;
+  return secs > 65535 ? 0 : (uint16_t)secs;
+}
+
+void scanSdAudioLibrary() {
+  File dir = SD.open(AUDIO_SONGS_DIR);
+  if (!dir) { Serial.printf("[AUDIO] library: %s not present\n", AUDIO_SONGS_DIR); return; }
+  if (!dir.isDirectory()) { dir.close(); return; }
+  int found = 0, skipped = 0;
+  for (File e = dir.openNextFile(); e; e = dir.openNextFile()) {
+    if (e.isDirectory()) { skipped++; e.close(); continue; }   // ignore subdirectories
+    const char *n = e.name();
+    const char *slash = strrchr(n, '/');
+    if (slash) n = slash + 1;                                   // some cores return a full path
+    size_t len = strlen(n);
+    // .wav only, case-insensitive. Anything else is silently ignored rather
+    // than listed as a row the user cannot play.
+    if (len > 4 && strcasecmp(n + len - 4, ".wav") == 0) {
+      if (audioLibraryAdd(AudioCategory::SONGS, n, wavDurationSeconds(e))) found++;
+      else { skipped++; Serial.println(F("[AUDIO] library full -- extra songs not listed")); }
+    } else {
+      skipped++;
+    }
+    e.close();
+  }
+  dir.close();
+  Serial.printf("[AUDIO] library scan: %d song(s), %d ignored\n", found, skipped);
+  // RECORDINGS deliberately stays empty: the Body owns the PSRAM recording and
+  // does not name it. Inventing a filename here would be the same lie the mock
+  // rows were removed for.
+}
+
 void setup() {
   Serial.setRxBufferSize(8192);  // absorb SD write stalls during SFX serial file transfers
   Serial.begin(115200);
@@ -3439,6 +3488,9 @@ void setup() {
 #else
   // TEMPORARY V1.2.3 build -- see block at top of file. Startup flow:
   // LOADING (60s approved boot sequence, logo showcase) -> HOME.
+  // Must precede buildAudioScreen(), which calls refreshLibrary() during
+  // construction -- registering afterwards would leave the first scan empty.
+  setAudioLibraryProvider(scanSdAudioLibrary);
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();

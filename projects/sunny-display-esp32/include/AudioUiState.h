@@ -40,6 +40,19 @@ struct AudioFileEntry {
 // the single entry point that will later re-read the card; today it just
 // (re)installs the mock fixtures.
 void refreshLibrary();
+
+// ---- Library backend seam (V1: microSD songs) ----
+// AudioUiState stays hardware-free -- no SD, no LVGL, no Serial -- exactly as
+// this header promises. The real microSD scan therefore lives in main.cpp and
+// REGISTERS itself here. refreshLibrary() clears both lists and calls the
+// provider, which feeds rows back through audioLibraryAdd().
+// With no provider registered the library is simply empty and the UI shows its
+// honest empty state. Mock rows are never reintroduced.
+typedef void (*AudioLibraryProvider)();
+void setAudioLibraryProvider(AudioLibraryProvider provider);
+// Returns false when the category is full (AUDIO_LIBRARY_CAPACITY).
+bool audioLibraryAdd(AudioCategory category, const char *name, uint16_t durationSec);
+
 int audioLibraryCount(AudioCategory category);
 const AudioFileEntry *audioLibraryItem(AudioCategory category, int index);
 

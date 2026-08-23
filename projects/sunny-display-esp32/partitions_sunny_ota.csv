@@ -1,0 +1,13 @@
+# Sunny Display — custom dual-OTA layout for the 4MB ESP32-WROOM-32E.
+# Replaces the framework default (app0/app1 0x140000 each + an unused 1.4MB
+# spiffs). Sunny keeps every visual asset on the microSD card, so the spiffs
+# partition was dead weight; reclaiming it funds two full-size OTA slots.
+# Changing this table REQUIRES a USB flash — firmware cannot rewrite the
+# partition table it is executing from.
+#
+# Name,     Type, SubType,  Offset,   Size,      Flags
+nvs,        data, nvs,      0x9000,   0x5000,
+otadata,    data, ota,      0xe000,   0x2000,
+app0,       app,  ota_0,    0x10000,  0x1F0000,
+app1,       app,  ota_1,    0x200000, 0x1F0000,
+coredump,   data, coredump, 0x3F0000, 0x10000,

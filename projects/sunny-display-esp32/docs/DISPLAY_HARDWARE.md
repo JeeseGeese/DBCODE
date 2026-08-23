@@ -268,20 +268,48 @@ engine + body link — measured from `.pio/build/esp32-wroom-32e/`):**
   `.dram0.bss` 97,600
 - Flash: **1,223,184 / 1,310,720 bytes (93.3%)** of the `app0` partition
 
-> **SUPERSEDED:** the original Phase 1 figures recorded here were
-> RAM 111,224 (33.9%) / Flash 661,477 (50.5%). Flash has since roughly
-> doubled. **Flash headroom is now the binding constraint on this board.**
+> **SUPERSEDED TWICE.** The original Phase 1 figures were RAM 111,224
+> (33.9%) / Flash 661,477 (50.5%). By 2026-08-18 Flash had roughly doubled
+> and was the binding constraint at 93.3% of a 1,310,720-byte `app0`.
+>
+> **That is no longer true.** On 2026-08-22 the board was migrated to a
+> custom dual-OTA partition table (below). Current: **1,090,497 /
+> 2,031,616 bytes = 53.7%, 941,119 bytes free.** The 93.3% figure remains
+> historically accurate at tag `sunny-display-animation-stable-v1`.
 
-Partition table (default `esp32dev` 4MB scheme, confirmed by decoding the
-built `partitions.bin`): `nvs` 20KB, `otadata` 8KB, `app0` 1.25MB,
-`app1` 1.25MB, `spiffs` 1.375MB, `coredump` 64KB. Note `app1`/`otadata`
-exist — an application-level self-update is *structurally* possible one
-day, but **nothing implements OTA today**; see "Flashing vs. self-update"
-below.
+### Partition table — CURRENT (custom dual-OTA, since 2026-08-22)
 
-**[RULE] New visual assets are microSD-first.** Baking another `.c` pixel
-array into firmware is a deliberate, justified decision at 93.3% full — not
-a default. See `V1.2.5_TOUCHSCREEN_VALIDATION.md` §2.
+`partitions_sunny_ota.csv`, set via `board_build.partitions` in
+`platformio.ini`, verified by decoding the built `partitions.bin`:
+
+    nvs       data nvs       0x009000 0x005000    20 KB
+    otadata   data ota       0x00E000 0x002000     8 KB
+    app0      app  ota_0     0x010000 0x1F0000   1984 KB = 2,031,616 B
+    app1      app  ota_1     0x200000 0x1F0000   1984 KB = 2,031,616 B
+    coredump  data coredump  0x3F0000 0x010000    64 KB
+                                                 ends exactly at 0x400000
+
+- **equal dual OTA application slots**, both 64 KB aligned
+- **`spiffs` removed** — the default scheme wasted 1,375 KB on a filesystem
+  Sunny never used, because every visual asset lives on the microSD card.
+  Reclaiming it is what funds two full-size OTA slots.
+- **`nvs` retained** (required by the Wi-Fi stack, and the future home for
+  runtime user-entered credentials), **`otadata` retained**, **`coredump`
+  retained**.
+- **Changing this table REQUIRES a USB flash** — firmware cannot rewrite the
+  partition table it is executing from. That migration was performed once, by
+  full erase + fresh USB flash; USB remains the permanent recovery path.
+
+Previous (framework default `esp32dev` 4MB scheme, pre-2026-08-22):
+`nvs` 20KB, `otadata` 8KB, `app0` 1.25MB, `app1` 1.25MB, `spiffs` 1.375MB,
+`coredump` 64KB.
+
+**[RULE] New visual assets are microSD-first.** This rule survives the
+partition migration. Even at 53.7% slot usage it is about **redraw
+participation and boot time**, not only space — see
+`SUNNY_UI_COMPONENTS.md` §3b and `ANIMATION_RENDERING_LESSONS.md`. Baking
+another `.c` pixel array into firmware remains a deliberate, justified
+decision — never a default. See `V1.2.5_TOUCHSCREEN_VALIDATION.md` §2.
 
 **UI tick/refresh rate:** LVGL's own defaults — 30ms draw period, 30ms
 input-read period (~33Hz), unchanged from the library default since

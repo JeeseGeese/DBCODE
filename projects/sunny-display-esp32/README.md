@@ -38,8 +38,55 @@ and Body-authoritative. Canonical records:
 - The body project's `docs/current/ENGINEERING_LESSONS.md` §11 — the *why*
   behind the UI/state architecture
 
-**Flash is the binding constraint: `app0` is 93.3% full.** New visual
-assets go on the microSD card, not into firmware.
+**Flash: `app0` is 53.7% full (1,090,497 / 2,031,616 bytes, 941,119 free)**
+since the Phase 2 dual-OTA partition migration. New visual assets still go on
+the microSD card, not into firmware — the microSD-first rule is about redraw
+cost and boot time, not just space.
+
+> Flash was the binding constraint at **93.3% of a 1,310,720-byte `app0`**
+> before the migration. That statement remains historically accurate at tag
+> `sunny-display-animation-stable-v1` and is no longer true after it.
+
+### Known gaps / deferred work
+
+Recorded so they are not mistaken for regressions. **None of these is
+implementation work today.**
+
+**Audio Library backend — NOT IMPLEMENTED.** The DIAG -> AUDIO screen renders
+an honest empty library today. This is by design, not a fault:
+
+- SD file enumeration: **not implemented** — `refreshLibrary()`
+  (`src/AudioUiState.cpp`) is an intentionally empty seam; it is the single
+  place that changes when the backend lands
+- Display-SD -> Body song playback: **not implemented** — `playSelected()`
+  only sets a transport flag. The Body's `BenchAudio` reads from `Serial`
+  (USB console) while the Display link is `Serial1`, so this needs a real
+  bridge, not a wiring change
+- mock library rows were deliberately removed: a row that cannot do what it
+  appears to do is worse than an empty list
+
+Known test-media state:
+
+    host   /home/jeese/Downloads/sunny_soaring_test.wav
+           2,880,044 B  MD5 c842379fa3342fa1c9b1c513cb8ceb18   VALID
+    microSD /sunny/audio/songs/Sunny_Bench_Test.wav
+           913,408 B                                        TRUNCATED (31.7%)
+
+The microSD copy is **not valid test media** — a previous transfer died part
+way. The verified host source must never be overwritten or resampled.
+
+Future Audio Library milestone, in order: re-transfer the verified WAV
+(`assets/reference/upload_sd_files.py` uses the firmware's `SFX PUT`
+protocol) -> verify destination size/hash -> implement SD enumeration in
+`refreshLibrary()` -> implement Display-SD -> Body playback transport -> wire
+the library PLAY controls to it -> physically validate. Items 3 and 4 are
+feature work.
+
+**Headbang frame pacing** — known pre-existing performance debt, unchanged by
+the dual-OTA migration (identical p50/p95/p99 before and after). Cause is the
+serialized render-then-prefetch pipeline; see
+`docs/ANIMATION_RENDERING_LESSONS.md` §8-9. Deferred until after the OTA
+baseline.
 
 ### Historical milestones
 

@@ -52,3 +52,11 @@ capture_*.txt
 *.pem
 *.key
 secrets.ini
+
+# --- Canonical Sunny SD runtime assets: REBUILD-CRITICAL, must escape *.bin ---
+# projects/sunny-display-esp32/assets/sdcard/ is the ONLY source from which a
+# blank microSD can be provisioned (scripts/provision_sunny_sd.sh). The blanket
+# *.bin rule above would silently drop all 189 files, which is precisely how the
+# 55 stage-power binaries came to exist only on the SD cards in the first place.
+!projects/sunny-display-esp32/assets/sdcard/
+!projects/sunny-display-esp32/assets/sdcard/**

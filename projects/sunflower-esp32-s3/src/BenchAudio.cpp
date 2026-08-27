@@ -13,6 +13,28 @@ namespace {
 // 4MB ceiling: well under the 8MB total, leaves headroom for MicRecorder's
 // ~320KB and normal firmware use. A 90s/16kHz/16-bit/mono clip is 2,880,000
 // bytes, comfortably inside this.
+// ---------------------------------------------------------------------------
+// TRANSPORT SOURCE. The loader was originally driven only from UART0 (the USB
+// console). The touchscreen now drives the SAME framed protocol over the P2
+// link (Body Serial1), so replies must go back to whichever transport ARMED
+// the transfer -- never broadcast to both, which would inject loader protocol
+// text into the other link's command stream.
+// The state machine, chunk bound, timeouts, DRAIN safety and playback handoff
+// are entirely unchanged; only the input source and the reply sink move.
+enum class BenchSource : uint8_t { USB, P2 };
+BenchSource benchSource = BenchSource::USB;
+
+// USB-ONLY human telemetry for P2-origin loads. The touchscreen's link IS its
+// UART0, so it must stay silent during a binary transfer -- but the Body's USB
+// console is a DIFFERENT UART from Serial1, so printing here is free and lets
+// the operator watch a preload they otherwise could not see.
+// These lines are diagnostics, NOT protocol: they go to Serial and never to
+// Serial1, and they never touch ACK timing, chunk state, DRAIN or playback.
+int8_t p2ProgressBucket = -1;  // last reported 10% step, -1 = none yet
+uint32_t p2RingBytes = 0;      // Serial1's ACTUAL ring; never assume UART0's
+
+Print &benchOut() { return benchSource == BenchSource::P2 ? (Print &)Serial1 : (Print &)Serial; }
+
 constexpr uint32_t MAX_BENCH_AUDIO_BYTES = 4u * 1024u * 1024u;
 
 // No byte at all for this long while a transfer is armed means the host is
@@ -97,7 +119,9 @@ bool loopArmed = false;
 // Every failure path funnels through here. Entering DRAIN (never IDLE) is
 // what keeps residual PCM away from the command parser -- see BenchAudio.h.
 void failTransfer(const char *why) {
-  Serial.printf("[BENCH AUDIO] ERR %s (at %lu / %lu bytes) -- discarding partial buffer, draining line\n", why,
+  if (benchSource == BenchSource::P2)
+    Serial.printf("[AUDIO P2] load error %s (at %lu bytes)\n", why, (unsigned long)receivedByteCount);
+  benchOut().printf("[BENCH AUDIO] ERR %s (at %lu / %lu bytes) -- discarding partial buffer, draining line\n", why,
                 (unsigned long)receivedByteCount, (unsigned long)targetByteCount);
   loaded = false;
   receivedByteCount = 0;
@@ -129,7 +153,9 @@ void finishTransfer() {
   // The host treats this exact line as the ONLY proof of a complete load --
   // it must carry the confirmed byte count so the host can verify it matches
   // what it declared and sent. A host that never sees this must exit nonzero.
-  Serial.printf("[BENCH AUDIO] COMPLETE %lu bytes (%.2fs) chunks=%lu peak=%d rms=%.1f\n",
+  if (benchSource == BenchSource::P2)
+    Serial.printf("[AUDIO P2] load complete bytes=%lu\n", (unsigned long)receivedByteCount);
+  benchOut().printf("[BENCH AUDIO] COMPLETE %lu bytes (%.2fs) chunks=%lu peak=%d rms=%.1f\n",
                 (unsigned long)receivedByteCount, (double)sampleCount / (double)I2S_SAMPLE_RATE,
                 (unsigned long)chunksReceived, peak, (double)rms);
 }
@@ -171,7 +197,7 @@ void handleHeaderLine() {
       return;
     }
     if (offset != receivedByteCount) {
-      Serial.printf("[BENCH AUDIO] offset mismatch: host says %lu, body has %lu\n", offset,
+      benchOut().printf("[BENCH AUDIO] offset mismatch: host says %lu, body has %lu\n", offset,
                     (unsigned long)receivedByteCount);
       failTransfer("offset-mismatch");
       return;
@@ -195,25 +221,56 @@ void handleHeaderLine() {
 }  // namespace
 
 void noteBenchAudioSerialRing(uint32_t ringBytes) { serialRingBytes = ringBytes; }
+void noteBenchAudioP2Ring(uint32_t ringBytes) { p2RingBytes = ringBytes; }
 
 uint32_t benchAudioMaxChunkBytes() {
   // A quarter of the real ring: one full chunk plus its ~24-byte header still
   // leaves the ring roughly three-quarters empty, so even a long loop() stall
   // (AudioAnalyzer's i2s_read alone may block 20ms) cannot overflow it while
   // a chunk is in flight. Derived from the measured ring, not assumed.
-  uint32_t quarter = serialRingBytes / 4;
+  // Derive from the ring the ACTIVE transport actually receives on. Using
+  // UART0's 8192 B figure for a P2 transfer is what allowed 512-byte chunks
+  // into a 256-byte Serial1 ring.
+  uint32_t ring = (benchSource == BenchSource::P2) ? p2RingBytes : serialRingBytes;
+  uint32_t quarter = ring / 4;
   if (quarter < BENCH_MIN_CHUNK_BYTES) return BENCH_MIN_CHUNK_BYTES;
   if (quarter > BENCH_MAX_CHUNK_BYTES) return BENCH_MAX_CHUNK_BYTES;
   return quarter;
 }
 
+bool benchAudioSourceIsP2() { return benchSource == BenchSource::P2; }
+
+// Both public entry points set the sink FIRST, then run the identical arming
+// core -- so a USB load after a P2 load can never keep replying over P2.
+bool armBenchAudioLoad(uint32_t byteCount);
+
 bool startBenchAudioLoad(uint32_t byteCount) {
+  if (rxState != RxState::IDLE) {  // refuse before retargeting the sink
+    Serial.println(F("[BENCH AUDIO] ERR busy -- a transfer is already active"));
+    return false;
+  }
+  benchSource = BenchSource::USB;
+  return armBenchAudioLoad(byteCount);
+}
+
+bool startBenchAudioLoadFromP2(uint32_t byteCount) {
+  if (rxState != RxState::IDLE) {  // an active USB load is never hijacked
+    Serial1.println(F("[BENCH AUDIO] ERR busy -- a transfer is already active"));
+    return false;
+  }
+  benchSource = BenchSource::P2;
+  bool ok = armBenchAudioLoad(byteCount);
+  if (!ok) benchSource = BenchSource::USB;
+  return ok;
+}
+
+bool armBenchAudioLoad(uint32_t byteCount) {
   if (rxState != RxState::IDLE) {
-    Serial.println(F("[BENCH AUDIO] ERR busy -- a transfer is already active ('speaker wav abort' to clear)"));
+    benchOut().println(F("[BENCH AUDIO] ERR busy -- a transfer is already active ('speaker wav abort' to clear)"));
     return false;
   }
   if (byteCount == 0 || byteCount > MAX_BENCH_AUDIO_BYTES) {
-    Serial.printf("[BENCH AUDIO] ERR range -- byteCount %lu out of range (1..%lu)\n", (unsigned long)byteCount,
+    benchOut().printf("[BENCH AUDIO] ERR range -- byteCount %lu out of range (1..%lu)\n", (unsigned long)byteCount,
                   (unsigned long)MAX_BENCH_AUDIO_BYTES);
     return false;
   }
@@ -225,11 +282,11 @@ bool startBenchAudioLoad(uint32_t byteCount) {
   if (!benchBuffer) {
     benchBuffer = (int16_t *)heap_caps_malloc(byteCount, MALLOC_CAP_SPIRAM);
     if (!benchBuffer) {
-      Serial.println(F("[BENCH AUDIO] ERR psram-alloc-failed"));
+      benchOut().println(F("[BENCH AUDIO] ERR psram-alloc-failed"));
       return false;
     }
     benchBufferBytes = byteCount;
-    Serial.printf("[BENCH AUDIO] PSRAM allocated: %lu bytes\n", (unsigned long)byteCount);
+    benchOut().printf("[BENCH AUDIO] PSRAM allocated: %lu bytes\n", (unsigned long)byteCount);
   }
   targetByteCount = byteCount;
   receivedByteCount = 0;
@@ -245,7 +302,11 @@ bool startBenchAudioLoad(uint32_t byteCount) {
   // Carries the chunk bound the host MUST obey, plus the real ring size it
   // was derived from, so a transfer can never be tuned by guesswork on the
   // host side alone.
-  Serial.printf("[BENCH AUDIO] READY %lu %lu %lu\n", (unsigned long)targetByteCount,
+  if (benchSource == BenchSource::P2) {
+    p2ProgressBucket = -1;
+    Serial.printf("[AUDIO P2] load start bytes=%lu\n", (unsigned long)targetByteCount);
+  }
+  benchOut().printf("[BENCH AUDIO] READY %lu %lu %lu\n", (unsigned long)targetByteCount,
                 (unsigned long)benchAudioMaxChunkBytes(), (unsigned long)serialRingBytes);
   return true;
 }
@@ -254,7 +315,7 @@ bool isBenchAudioReceiving() { return rxState != RxState::IDLE; }
 
 void abortBenchAudioLoad(const char *why) {
   if (rxState == RxState::IDLE) {
-    Serial.println(F("[BENCH AUDIO] No transfer active"));
+    benchOut().println(F("[BENCH AUDIO] No transfer active"));
     return;
   }
   failTransfer(why ? why : "operator-abort");
@@ -288,7 +349,14 @@ void feedBenchAudioByte(uint8_t b) {
         rxState = RxState::HEADER;
         // Flow control: the host sends nothing until it sees this, so at no
         // point are more bytes in flight than the RX ring can absorb.
-        Serial.printf("ACK %lu\n", (unsigned long)receivedByteCount);
+        benchOut().printf("ACK %lu\n", (unsigned long)receivedByteCount);
+        if (benchSource == BenchSource::P2 && targetByteCount) {
+          int8_t bucket = (int8_t)((uint64_t)receivedByteCount * 10 / targetByteCount);
+          if (bucket > p2ProgressBucket) {  // at most 10 lines per transfer
+            p2ProgressBucket = bucket;
+            Serial.printf("[AUDIO P2] %d%%\n", (int)bucket * 10);
+          }
+        }
       }
       return;
     }
@@ -322,7 +390,8 @@ void updateBenchAudio(unsigned long nowMs) {
     if (elapsedAtLeast(nowMs, lastByteMs, BENCH_DRAIN_QUIET_MS)) {
       rxState = RxState::IDLE;
       headerLen = 0;
-      Serial.println(F("[BENCH AUDIO] IDLE -- command parser restored"));
+      benchOut().println(F("[BENCH AUDIO] IDLE -- command parser restored"));
+      benchSource = BenchSource::USB;  // back to the default sink once the line is clean
     }
     return;
   }
@@ -334,13 +403,13 @@ void updateBenchAudio(unsigned long nowMs) {
 
 bool startBenchAudioPlay(bool loop) {
   if (rxState != RxState::IDLE) {
-    Serial.println(F("[BENCH AUDIO] Refused -- a transfer is still active"));
+    benchOut().println(F("[BENCH AUDIO] Refused -- a transfer is still active"));
     return false;
   }
   // A partial or aborted load is never playable: loaded is set only by
   // finishTransfer(), which runs only after the byte count was verified.
   if (!loaded || !benchBuffer || targetByteCount == 0) {
-    Serial.println(F("[BENCH AUDIO] Refused -- nothing loaded yet ('speaker wav load <bytes>' first)"));
+    benchOut().println(F("[BENCH AUDIO] Refused -- nothing loaded yet ('speaker wav load <bytes>' first)"));
     return false;
   }
   size_t sampleCount = targetByteCount / 2;
@@ -358,15 +427,15 @@ void printBenchAudioStatus() {
                           : (rxState == RxState::HEADER)  ? "awaiting-header"
                           : (rxState == RxState::PAYLOAD) ? "receiving-chunk"
                                                           : "draining";
-  Serial.printf("[BENCH AUDIO] state=%s ring=%lu maxChunk=%lu\n", stateName, (unsigned long)serialRingBytes,
+  benchOut().printf("[BENCH AUDIO] state=%s ring=%lu maxChunk=%lu\n", stateName, (unsigned long)serialRingBytes,
                 (unsigned long)benchAudioMaxChunkBytes());
   if (rxState == RxState::HEADER || rxState == RxState::PAYLOAD) {
-    Serial.printf("[BENCH AUDIO] Receiving: %lu / %lu bytes (%lu chunks)\n", (unsigned long)receivedByteCount,
+    benchOut().printf("[BENCH AUDIO] Receiving: %lu / %lu bytes (%lu chunks)\n", (unsigned long)receivedByteCount,
                   (unsigned long)targetByteCount, (unsigned long)chunksReceived);
   } else if (loaded) {
-    Serial.printf("[BENCH AUDIO] Loaded: %lu bytes (%.2fs), loopArmed=%d\n", (unsigned long)targetByteCount,
+    benchOut().printf("[BENCH AUDIO] Loaded: %lu bytes (%.2fs), loopArmed=%d\n", (unsigned long)targetByteCount,
                   (double)(targetByteCount / 2) / (double)I2S_SAMPLE_RATE, loopArmed ? 1 : 0);
   } else {
-    Serial.println(F("[BENCH AUDIO] Nothing loaded yet"));
+    benchOut().println(F("[BENCH AUDIO] Nothing loaded yet"));
   }
 }

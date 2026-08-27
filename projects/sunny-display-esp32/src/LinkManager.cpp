@@ -1,4 +1,51 @@
 #include "LinkManager.h"
+#include <stdarg.h>
+#include "DebugHistory.h"
+
+bool g_linkQuiet = false;
+void setLinkQuiet(bool quiet) { g_linkQuiet = quiet; }
+bool linkQuiet() { return g_linkQuiet; }
+
+// main.cpp installs this; LinkManager stays free of LVGL and DebugHistory.
+void (*g_linkErrorSink)(const char *, DbgSeverity) = nullptr;
+void setLinkErrorSink(void (*fn)(const char *, DbgSeverity)) { g_linkErrorSink = fn; }
+void noteLinkError(const char *friendly, DbgSeverity sev) {
+  if (g_linkErrorSink) g_linkErrorSink(friendly, sev);
+}
+
+// UART0 IS THE P2 WIRE. While a binary song preload owns it, NO ordinary
+// diagnostic may be emitted -- 48 non-newline bytes landing between AUDIO_LOAD
+// and the first BW overflow the Body's HEADER accumulator, which is exactly
+// what produced 'header-overflow at 0 bytes' on first attempts.
+// Every diagnostic in this file routes through these; the transfer protocol
+// itself (AUDIO_LOAD / BW / payload / BE / AUDIO_ABORT, in main.cpp) does not.
+void linkLogf(const char *fmt, ...) {
+  if (g_linkQuiet) return;
+  va_list ap; va_start(ap, fmt);
+  char buf[192];
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  Serial.print(buf);
+}
+void linkLogln(const __FlashStringHelper *msg) { if (!g_linkQuiet) Serial.println(msg); }
+
+// Ordinary LINK protocol TX (PING/PONG/commands). These are legitimate on the
+// wire normally, but during a song preload they would land inside the binary
+// payload, so they are suppressed too. Only the audio-transfer protocol in
+// main.cpp may write while quiet.
+void linkSend(const __FlashStringHelper *msg) { if (!g_linkQuiet) Serial.print(msg); }
+
+// Formatted LINK PROTOCOL command (LED_MODE / BODY_BRIGHTNESS / RECORD / ...).
+// Same quiet gate as linkSend(), but deliberately SEPARATE from linkLogf() so
+// "a command on the wire" never reads like "a debug line" in source.
+void linkSendf(const char *fmt, ...) {
+  if (g_linkQuiet) return;
+  va_list ap; va_start(ap, fmt);
+  char buf[96];
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  Serial.print(buf);
+}
 
 namespace {
 // Heartbeat cadence and the timeout it must comfortably clear (2+ missed
@@ -91,7 +138,7 @@ void parseLedModeField(const String &statusRest) {
   String name = statusRest.substring(start, end);
   snprintf(ledMode, sizeof(ledMode), "%s", name.c_str());
   ledModeIsKnown = true;
-  Serial.printf("[UI] status sync LED_MODE=%s\n", ledMode);
+  linkLogf("[UI] status sync LED_MODE=%s\n", ledMode);
 }
 
 // Extracts "BRIGHTNESS=<0-3 digits>" from a STATUS payload. Bounded,
@@ -137,11 +184,14 @@ void parseMicSensitivityField(const String &statusRest) {
 }  // namespace
 
 void initLinkManager() {
-  Serial.println(F("[LINK] using UART0/Serial (shared with USB console + P2 \"Serial Port\" connector)"));
+  linkLogln(F("[LINK] using UART0/Serial (shared with USB console + P2 \"Serial Port\" connector)"));
   sendLinkGetStatus();  // one attempt at boot; harmless no-op if nothing is connected yet
 }
 
+
+
 void updateLinkManager(unsigned long nowMs) {
+  if (g_linkQuiet) return;  // binary preload owns the wire; emit nothing
   if (nowMs - lastHeartbeatMs >= HEARTBEAT_MS) {
     lastHeartbeatMs = nowMs;
     sendLinkPing();
@@ -150,20 +200,20 @@ void updateLinkManager(unsigned long nowMs) {
 
 bool handleLinkLine(const String &line) {
   if (line == "PONG") {
-    Serial.println(F("[LINK] RX PONG"));
+    linkLogln(F("[LINK] RX PONG"));
     markLinked();
     return true;
   }
   if (line == "PING") {  // symmetry: answer a body-initiated ping too
-    Serial.println(F("[LINK] RX PING"));
-    Serial.print(F("PONG\n"));
-    Serial.println(F("[LINK] TX PONG"));
+    linkLogln(F("[LINK] RX PING"));
+    linkSend(F("PONG\n"));
+    linkLogln(F("[LINK] TX PONG"));
     markLinked();
     return true;
   }
   if (line.startsWith("STATUS ")) {
     String rest = line.substring(7);
-    Serial.printf("[LINK] RX STATUS %s\n", rest.c_str());
+    linkLogf("[LINK] RX STATUS %s\n", rest.c_str());
     snprintf(lastStatus, sizeof(lastStatus), "%s", rest.c_str());
     parseBodyLightsField(rest);
     parseLedModeField(rest);
@@ -182,7 +232,7 @@ bool handleLinkLine(const String &line) {
   if (line == "STATE BODY_LIGHTS ON" || line == "STATE BODY_LIGHTS OFF") {
     bodyLightsOn = line.endsWith("ON");
     bodyLightsIsKnown = true;
-    Serial.printf("[LINK] RX STATE BODY_LIGHTS %s\n", bodyLightsOn ? "ON" : "OFF");
+    linkLogf("[LINK] RX STATE BODY_LIGHTS %s\n", bodyLightsOn ? "ON" : "OFF");
     markLinked();
     return true;
   }
@@ -196,7 +246,7 @@ bool handleLinkLine(const String &line) {
     String name = line.substring(15);
     snprintf(ledMode, sizeof(ledMode), "%s", name.c_str());
     ledModeIsKnown = true;
-    Serial.printf("[LINK] RX STATE LED_MODE %s\n", ledMode);
+    linkLogf("[LINK] RX STATE LED_MODE %s\n", ledMode);
     markLinked();
     return true;
   }
@@ -215,9 +265,9 @@ bool handleLinkLine(const String &line) {
     if (any && v <= 100) {
       bodyBrightness = (uint8_t)v;
       bodyBrightnessIsKnown = true;
-      Serial.printf("[LINK] RX STATE BRIGHTNESS %u\n", (unsigned)bodyBrightness);
+      linkLogf("[LINK] RX STATE BRIGHTNESS %u\n", (unsigned)bodyBrightness);
     } else {
-      Serial.printf("[LINK] RX STATE BRIGHTNESS (malformed) %s\n", line.c_str());
+      linkLogf("[LINK] RX STATE BRIGHTNESS (malformed) %s\n", line.c_str());
     }
     markLinked();
     return true;
@@ -236,9 +286,9 @@ bool handleLinkLine(const String &line) {
     if (any && v >= 1 && v <= 100) {
       micSensitivity = (uint8_t)v;
       micSensitivityIsKnown = true;
-      Serial.printf("[LINK] RX STATE MIC_SENSITIVITY %u\n", (unsigned)micSensitivity);
+      linkLogf("[LINK] RX STATE MIC_SENSITIVITY %u\n", (unsigned)micSensitivity);
     } else {
-      Serial.printf("[LINK] RX STATE MIC_SENSITIVITY (malformed) %s\n", line.c_str());
+      linkLogf("[LINK] RX STATE MIC_SENSITIVITY (malformed) %s\n", line.c_str());
     }
     markLinked();
     return true;
@@ -269,13 +319,13 @@ bool handleLinkLine(const String &line) {
   if (line.startsWith("STATE SPEAKER_VOLUME ")) {
     speakerVolume = (uint8_t)line.substring(21).toInt();
     speakerVolumeIsKnown = true;
-    Serial.printf("[LINK] RX STATE SPEAKER_VOLUME %u\n", (unsigned)speakerVolume);
+    linkLogf("[LINK] RX STATE SPEAKER_VOLUME %u\n", (unsigned)speakerVolume);
     markLinked();
     return true;
   }
   if (line.startsWith("STATE RECORD_SECS ")) {
     recordSeconds = (uint32_t)line.substring(18).toInt();
-    Serial.printf("[LINK] RX STATE RECORD_SECS %lu\n", (unsigned long)recordSeconds);
+    linkLogf("[LINK] RX STATE RECORD_SECS %lu\n", (unsigned long)recordSeconds);
     markLinked();
     return true;
   }
@@ -283,7 +333,7 @@ bool handleLinkLine(const String &line) {
     recordState = line.substring(13);
     recordState.trim();
     recordStateIsKnown = true;
-    Serial.printf("[LINK] RX STATE RECORD %s\n", recordState.c_str());
+    linkLogf("[LINK] RX STATE RECORD %s\n", recordState.c_str());
     markLinked();
     return true;
   }
@@ -292,21 +342,21 @@ bool handleLinkLine(const String &line) {
     // state, so this exists purely to let the UI say "that was refused" --
     // never to infer what the recorder is actually doing.
     recordRefused = true;
-    Serial.printf("[LINK] RX %s\n", line.c_str());
+    linkLogf("[LINK] RX %s\n", line.c_str());
     markLinked();
     return true;
   }
   if (line == "STATE AUDIO_LED ON" || line == "STATE AUDIO_LED OFF") {
     audioLedOn = line.endsWith("ON");
     audioLedIsKnown = true;
-    Serial.printf("[LINK] RX STATE AUDIO_LED %s\n", audioLedOn ? "ON" : "OFF");
+    linkLogf("[LINK] RX STATE AUDIO_LED %s\n", audioLedOn ? "ON" : "OFF");
     markLinked();
     return true;
   }
   if (line == "STATE AUDIO_MOTOR ON" || line == "STATE AUDIO_MOTOR OFF") {
     audioMotorOn = line.endsWith("ON");
     audioMotorIsKnown = true;
-    Serial.printf("[LINK] RX STATE AUDIO_MOTOR %s\n", audioMotorOn ? "ON" : "OFF");
+    linkLogf("[LINK] RX STATE AUDIO_MOTOR %s\n", audioMotorOn ? "ON" : "OFF");
     markLinked();
     return true;
   }
@@ -316,40 +366,53 @@ bool handleLinkLine(const String &line) {
   if (line == "STATE LEDS_READY 1" || line == "STATE LEDS_READY 0") {
     bodyLedsReady = line.endsWith("1");
     bodyLedsReadyIsKnown = true;
-    Serial.printf("[LINK] RX STATE LEDS_READY %d\n", bodyLedsReady ? 1 : 0);
+    linkLogf("[LINK] RX STATE LEDS_READY %d\n", bodyLedsReady ? 1 : 0);
     markLinked();
     return true;
   }
   if (line == "STATE MIC_READY 1" || line == "STATE MIC_READY 0") {
     bodyMicReady = line.endsWith("1");
     bodyMicReadyIsKnown = true;
-    Serial.printf("[LINK] RX STATE MIC_READY %d\n", bodyMicReady ? 1 : 0);
+    linkLogf("[LINK] RX STATE MIC_READY %d\n", bodyMicReady ? 1 : 0);
     markLinked();
     return true;
   }
   if (line == "STATE SPEAKER_READY 1" || line == "STATE SPEAKER_READY 0") {
     bodySpeakerReady = line.endsWith("1");
     bodySpeakerReadyIsKnown = true;
-    Serial.printf("[LINK] RX STATE SPEAKER_READY %d\n", bodySpeakerReady ? 1 : 0);
+    linkLogf("[LINK] RX STATE SPEAKER_READY %d\n", bodySpeakerReady ? 1 : 0);
     markLinked();
     return true;
   }
   if (line == "STATE MOTOR_READY 1" || line == "STATE MOTOR_READY 0") {
     bodyMotorReady = line.endsWith("1");
     bodyMotorReadyIsKnown = true;
-    Serial.printf("[LINK] RX STATE MOTOR_READY %d\n", bodyMotorReady ? 1 : 0);
+    linkLogf("[LINK] RX STATE MOTOR_READY %d\n", bodyMotorReady ? 1 : 0);
     markLinked();
     return true;
   }
   if (line == "STATE BOOT_COMPLETE 1" || line == "STATE BOOT_COMPLETE 0") {
     bodyBootIsComplete = line.endsWith("1");
     bodyBootCompleteIsKnown = true;
-    Serial.printf("[LINK] RX STATE BOOT_COMPLETE %d\n", bodyBootIsComplete ? 1 : 0);
+    linkLogf("[LINK] RX STATE BOOT_COMPLETE %d\n", bodyBootIsComplete ? 1 : 0);
     markLinked();
     return true;
   }
   if (line.startsWith("ERR")) {
-    Serial.printf("[LINK] RX %s\n", line.c_str());
+      // The Body rejected a user action. Translate its machine code into ONE
+      // short human line so a rejected tap never looks like it succeeded.
+      // No new protocol -- these are exactly the ERR replies the Body sends.
+      const char *friendly = "Sunny rejected that action";
+      DbgSeverity sev = DbgSeverity::Warn;
+      if      (line.startsWith("ERR AUDIO_MOTOR"))     friendly = "Motor action blocked";
+      else if (line.startsWith("ERR RECORD"))          friendly = "Recording unavailable";
+      else if (line.startsWith("ERR BRIGHTNESS"))      friendly = "Invalid brightness value";
+      else if (line.startsWith("ERR SPEAKER_VOLUME"))  friendly = "Invalid speaker volume";
+      else if (line.startsWith("ERR MIC_SENSITIVITY")) friendly = "Invalid mic sensitivity";
+      else if (line.startsWith("ERR LED_MODE"))        friendly = "Unknown LED mode";
+      else if (line.startsWith("ERR SPEAKER_TEST")) { friendly = "Speaker not ready"; sev = DbgSeverity::Error; }
+      noteLinkError(friendly, sev);
+    linkLogf("[LINK] RX %s\n", line.c_str());
     markLinked();  // body is still there and answering, just rejected the request
     return true;
   }
@@ -357,43 +420,43 @@ bool handleLinkLine(const String &line) {
 }
 
 void sendLinkPing() {
-  Serial.print(F("PING\n"));
-  Serial.println(F("[LINK] TX PING"));
+  linkSend(F("PING\n"));
+  linkLogln(F("[LINK] TX PING"));
 }
 
 void sendLinkGetStatus() {
-  Serial.print(F("GET_STATUS\n"));
-  Serial.println(F("[LINK] TX GET_STATUS"));
+  linkSend(F("GET_STATUS\n"));
+  linkLogln(F("[LINK] TX GET_STATUS"));
 }
 
 void sendBodyLightsCommand(bool on) {
-  Serial.print(on ? F("BODY_LIGHTS ON\n") : F("BODY_LIGHTS OFF\n"));
-  Serial.printf("[LINK] TX BODY_LIGHTS %s\n", on ? "ON" : "OFF");
+  linkSend(on ? F("BODY_LIGHTS ON\n") : F("BODY_LIGHTS OFF\n"));
+  linkLogf("[LINK] TX BODY_LIGHTS %s\n", on ? "ON" : "OFF");
 }
 
 void sendLedModeCommand(const char *name) {
-  Serial.printf("LED_MODE %s\n", name);
-  Serial.printf("[LINK] TX LED_MODE %s\n", name);
+  linkSendf("LED_MODE %s\n", name);
+  linkLogf("[LINK] TX LED_MODE %s\n", name);
 }
 
 void sendBodyBrightnessCommand(uint8_t pct) {
-  Serial.printf("BODY_BRIGHTNESS %u\n", (unsigned)pct);
-  Serial.printf("[LINK] TX BODY_BRIGHTNESS %u\n", (unsigned)pct);
+  linkSendf("BODY_BRIGHTNESS %u\n", (unsigned)pct);
+  linkLogf("[LINK] TX BODY_BRIGHTNESS %u\n", (unsigned)pct);
 }
 
 void sendAudioLedCommand(bool on) {
-  Serial.print(on ? F("AUDIO_LED ON\n") : F("AUDIO_LED OFF\n"));
-  Serial.printf("[LINK] TX AUDIO_LED %s\n", on ? "ON" : "OFF");
+  linkSend(on ? F("AUDIO_LED ON\n") : F("AUDIO_LED OFF\n"));
+  linkLogf("[LINK] TX AUDIO_LED %s\n", on ? "ON" : "OFF");
 }
 
 void sendAudioMotorCommand(bool on) {
-  Serial.print(on ? F("AUDIO_MOTOR ON\n") : F("AUDIO_MOTOR OFF\n"));
-  Serial.printf("[LINK] TX AUDIO_MOTOR %s\n", on ? "ON" : "OFF");
+  linkSend(on ? F("AUDIO_MOTOR ON\n") : F("AUDIO_MOTOR OFF\n"));
+  linkLogf("[LINK] TX AUDIO_MOTOR %s\n", on ? "ON" : "OFF");
 }
 
 void sendMicSensitivityCommand(uint8_t pct) {
-  Serial.printf("MIC_SENSITIVITY %u\n", (unsigned)pct);
-  Serial.printf("[LINK] TX MIC_SENSITIVITY %u\n", (unsigned)pct);
+  linkSendf("MIC_SENSITIVITY %u\n", (unsigned)pct);
+  linkLogf("[LINK] TX MIC_SENSITIVITY %u\n", (unsigned)pct);
 }
 
 bool isBodyLinked() { return linkEverSeen && (millis() - lastRxMs) < LINK_TIMEOUT_MS; }
@@ -433,8 +496,8 @@ bool bodyBootCompleteKnown() { return bodyBootCompleteIsKnown; }
 const char *lastBodyStatus() { return lastStatus; }
 
 void sendRecordCommand(const char *action) {
-  Serial.printf("RECORD %s\n", action);  // Serial IS the link on this board (P2 = UART0)
-  Serial.printf("[LINK] TX RECORD %s\n", action);
+  linkSendf("RECORD %s\n", action);  // Serial IS the link on this board (P2 = UART0)
+  linkLogf("[LINK] TX RECORD %s\n", action);
 }
 
 const char *bodyRecordState() { return recordState.c_str(); }
@@ -449,8 +512,8 @@ bool consumeRecordRefused() {
 
 void sendSpeakerVolumeCommand(uint8_t percent) {
   if (percent > 100) percent = 100;
-  Serial.printf("SPEAKER_VOLUME %u\n", (unsigned)percent);  // Serial IS the link on this board (P2 = UART0)
-  Serial.printf("[LINK] TX SPEAKER_VOLUME %u\n", (unsigned)percent);
+  linkSendf("SPEAKER_VOLUME %u\n", (unsigned)percent);  // Serial IS the link on this board (P2 = UART0)
+  linkLogf("[LINK] TX SPEAKER_VOLUME %u\n", (unsigned)percent);
 }
 
 uint8_t bodySpeakerVolume() { return speakerVolume; }

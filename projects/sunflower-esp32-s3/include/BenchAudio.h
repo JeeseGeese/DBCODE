@@ -93,6 +93,17 @@
 // if byteCount is out of range or PSRAM allocation fails.
 bool startBenchAudioLoad(uint32_t byteCount);
 
+// Same loader, armed from the touchscreen over the P2 link (Serial1) instead
+// of the USB console. Identical state machine, chunk bound, timeouts, DRAIN
+// safety and playback handoff -- only the input source and reply sink differ.
+// Replies (READY/ACK/COMPLETE/ERR) go back over Serial1, never to USB.
+bool startBenchAudioLoadFromP2(uint32_t byteCount);
+
+// True when the ACTIVE transfer was armed from P2. The Body link reader uses
+// this to decide whether incoming Serial1 bytes are loader payload rather than
+// command text. USB-armed transfers are unaffected.
+bool benchAudioSourceIsP2();
+
 // True whenever this module owns Serial input -- i.e. in HEADER, PAYLOAD or
 // DRAIN. pollSerialDispatcher() checks this FIRST, before any reserved-byte
 // interception, and hands matching bytes to feedBenchAudioByte() instead of
@@ -125,6 +136,13 @@ uint32_t benchAudioMaxChunkBytes();
 // Serial.begin(), so reporting the real figure (rather than the requested
 // one) is what makes the derived chunk bound trustworthy.
 void noteBenchAudioSerialRing(uint32_t ringBytes);
+
+// Same idea for the P2 link (Serial1), reported separately. The chunk bound
+// MUST be derived from the ring the payload actually arrives on: UART0's ring
+// is 8192 B, but Serial1's default is only 256 B -- half a 512-byte chunk.
+// Sending 512 B into a 256 B ring destroys bytes on any loop() stall, which is
+// exactly what produced 'header-overflow at 0' and 'rx-timeout at 854399'.
+void noteBenchAudioP2Ring(uint32_t ringBytes);
 
 // 'speaker wav play' / 'speaker wav loop': plays the loaded clip through the
 // existing scheduler. Both refuse (and print why) unless a transfer completed

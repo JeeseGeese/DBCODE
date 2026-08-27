@@ -389,6 +389,20 @@ void handleLine(const char *line) {
       setSpeakerVolumePercent((uint8_t)pct);
     }
     sendSpeakerVolumeState();  // truth either way -- a refusal cannot leave a fake value on screen
+  } else if (strncmp(line, "AUDIO_LOAD ", 11) == 0) {
+    // Touchscreen preload: arm the SAME framed loader the USB console uses.
+    // Payload is headerless 16k/16-bit/mono PCM; the Display strips the WAV
+    // header. Reply (READY/ACK/COMPLETE/ERR) goes back over P2 only.
+    uint32_t bytes = (uint32_t)strtoul(line + 11, nullptr, 10);
+    startBenchAudioLoadFromP2(bytes);
+  } else if (strcmp(line, "AUDIO_PLAY") == 0) {
+    bool ok = startBenchAudioPlay(false);
+    Serial1.printf("STATE PLAYBACK %s\n", ok ? "PLAYING" : "ERROR");
+  } else if (strcmp(line, "AUDIO_STOP") == 0) {
+    stopSpeakerTest();
+    Serial1.println(F("STATE PLAYBACK STOPPED"));
+  } else if (strcmp(line, "AUDIO_ABORT") == 0) {
+    abortBenchAudioLoad("p2-abort");
   } else if (strcmp(line, "RECORD START") == 0) {
     Serial.println(F("[LINK] RX RECORD START"));
     // startMicRecording() enforces the existing mutual exclusion (it refuses
@@ -514,14 +528,31 @@ void handleLine(const char *line) {
 }  // namespace
 
 void initLinkManager() {
+  // MUST precede begin() -- setRxBufferSize() is a silent no-op afterwards.
+  // The default 256 B ring is HALF a 512-byte loader chunk, so any loop() stall
+  // (LED show, i2s_read, motor work) destroyed payload bytes mid-transfer.
+  // 2048 B restores the loader's "chunk <= a quarter of the ring" invariant.
+  size_t p2Ring = Serial1.setRxBufferSize(2048);
   Serial1.begin(LINK_BAUD, SERIAL_8N1, LINK_PIN_RX, LINK_PIN_TX);
-  Serial.printf("[LINK] UART1 ready (RX=GPIO%d TX=GPIO%d @ %lu baud)\n", LINK_PIN_RX, LINK_PIN_TX,
-                (unsigned long)LINK_BAUD);
+  noteBenchAudioP2Ring((uint32_t)p2Ring);  // report the REAL size, not the request
+  Serial.printf("[LINK] UART1 ready (RX=GPIO%d TX=GPIO%d @ %lu baud, RX ring %u B, P2 maxChunk %lu B)\n",
+                LINK_PIN_RX, LINK_PIN_TX, (unsigned long)LINK_BAUD, (unsigned)p2Ring,
+                (unsigned long)benchAudioMaxChunkBytes());
 }
 
 void updateLinkManager(unsigned long nowMs) {
   while (Serial1.available()) {
     char c = (char)Serial1.read();
+    // BINARY LOADER OWNS THE LINK. While a P2-armed transfer is in HEADER,
+    // PAYLOAD or DRAIN, every incoming byte goes to the framed state machine
+    // and NONE reaches handleLine(). This is the P2 enforcement point for the
+    // permanent invariant: RAW BINARY AUDIO MUST NEVER BE INTERPRETED AS
+    // SUNNY COMMANDS. It must stay first in this loop, and it must remain
+    // true across the whole DRAIN, exactly as the USB path does.
+    if (isBenchAudioReceiving() && benchAudioSourceIsP2()) {
+      feedBenchAudioByte((uint8_t)c);
+      continue;
+    }
     if (c == '\n' || c == '\r') {
       if (lineLen > 0) {
         lineBuf[lineLen] = '\0';

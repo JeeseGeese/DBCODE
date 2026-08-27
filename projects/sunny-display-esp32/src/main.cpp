@@ -14,6 +14,7 @@
 #include "sunny_railrider_frames.h"
 #include "sunny_stage_cues.h"  // approved timing/offsets only -- frame PIXELS live on microSD
 #include "LinkManager.h"       // body <-> display link -- fully wired; see LinkManager.h's protocol comment
+#include "DebugHistory.h"    // DIAG -> DEBUG HISTORY: 32-entry static RAM ring, no heap/SD
 #include "AudioUiState.h"    // DIAG -> AUDIO LAB screen state; pure logic, no LVGL/UART (see its header)
 
 // ---------------------------------------------------------------------------
@@ -105,6 +106,7 @@ lv_obj_t *homeScreen = nullptr;
 lv_obj_t *statusScreen = nullptr;
 lv_obj_t *diagScreen = nullptr;
 lv_obj_t *audioScreen = nullptr;  // DIAG sub-screen (AUDIO LAB) -- not a 4th nav destination
+lv_obj_t *debugScreen = nullptr;   // DIAG sub-screen (DEBUG HISTORY) -- also not a nav destination
 lv_obj_t *sunnySprite = nullptr;   // the ONE Sunny foreground layer -- idle sprite or SD frame
 lv_obj_t *homeHeaderImage = nullptr;  // the fully-lit runtime header (hidden during stage power-on)
 
@@ -112,6 +114,8 @@ void showHomeScreen();
 void showStatusScreen();
 void showDiagScreen();
 void showAudioScreen();  // DIAG -> AUDIO LAB
+void showDebugScreen();  // DIAG -> DEBUG HISTORY
+void noteDebugEvent(DbgSource src, DbgSeverity sev, const char *msg);
 void applyTheme(int mode);         // 0=LIGHT 1=DARK 2=PARTY (defined below)
 void startIdleAnimation();
 void startHeadbangAnimation();
@@ -121,9 +125,11 @@ void startRailRiderAnimation();
 void stopAnimations();
 void noteUserInteraction();        // resets the idle auto-cycle inactivity timer
 
+
 // Last-processed touch point, for the [TOUCH] log lines only — read from
 // LVGL's active indev, no TouchManager/calibration involvement.
 void logNavTouch(const char *name) {
+  if (linkQuiet()) return;  // UART0 is the P2 wire during a song preload
   noteUserInteraction();  // every nav/mode touch is "meaningful interaction" for the auto-cycle
   lv_point_t p = {-1, -1};
   lv_indev_t *indev = lv_indev_active();
@@ -1817,6 +1823,7 @@ void makeLedModeGrid(lv_obj_t *panel) {
 // GOOD highlight is left exactly as it was, never silently reset to mode
 // 0 or blanked.
 void syncLedModeGrid() {
+  if (linkQuiet()) return;  // no UART0 output while a preload owns the wire
   if (!ledModeKnown()) return;
   static char lastSynced[16] = "";
   const char *confirmed = currentLedMode();
@@ -2441,6 +2448,253 @@ lv_obj_t *buildToolScreen(const char *title, lv_event_cb_t onBack, lv_obj_t **co
 // panel rather than shrunk to fit everything on one screenful. The page scrolls
 // vertically, which buildStageScreen() already provides.
 
+// ---------------------------------------------------------------------------
+// SONG PRELOAD: Display microSD -> P2 -> Body PSRAM, using the Body's ALREADY
+// PROVEN framed loader (BW/ACK/BE). This is NOT live streaming -- the whole
+// clip is transferred first, then the Body plays it from PSRAM through its
+// existing validated PCM path. Nothing about the Body's audio stack is
+// duplicated here.
+//
+// THE WIRE IS UART0. Every Serial.printf on this board goes out the same TX
+// line the Body is reading payload from, so a single stray debug byte would
+// corrupt a chunk -- and the loader treats a mismatch as an error, never a
+// seek. Therefore the transfer runs with setLinkQuiet(true) and prints NOTHING
+// until it is over. Progress is tracked in RAM for the UI instead.
+//
+// Flow control is the Body's: exactly one chunk is in flight, and the next is
+// sent only when ACK <nextOffset> arrives. A Display stall costs latency, not
+// data -- the same property that made the USB loader reliable.
+constexpr char AUDIO_SONGS_DIR[] = "/sunny/audio/songs";  // shared by the library scanner and the preloader
+
+enum class SongXfer : uint8_t { IDLE, ARMING, SENDING, FINALIZING, DONE, FAILED };
+SongXfer songXferState = SongXfer::IDLE;
+File songFile;
+uint32_t songTotalPcm = 0, songAckOffset = 0, songMaxChunk = 512;
+uint32_t songXferStartMs = 0, songXferLastMs = 0;
+uint32_t songUnquietAtMs = 0;  // deferred un-quiet so the Body can finish DRAIN
+char songLoadedName[AUDIO_NAME_MAX] = "";   // what the Body currently holds
+// Set when the BODY tells us its PSRAM clip is gone (STATE PLAYBACK ERROR).
+// The Body is authoritative for playback; the Display must believe it rather
+// than keep asserting a cache that a Body reboot already destroyed. PSRAM does
+// not survive a reset, so every Body reflash/power-cycle invalidates the clip.
+bool songReloadRequired = false;
+char songXferName[AUDIO_NAME_MAX] = "";
+const char *songXferError = "";
+uint8_t songChunk[512];  // the ONLY new buffer this feature adds (512 B static)
+
+constexpr uint32_t SONG_XFER_TIMEOUT_MS = 20000;  // > the Body's own 15s stall timeout
+
+int songProgressPercent() {
+  if (songTotalPcm == 0) return 0;
+  return (int)((uint64_t)songAckOffset * 100 / songTotalPcm);
+}
+bool songIsLoaded(const char *name) { return name && songLoadedName[0] && strcmp(songLoadedName, name) == 0; }
+bool songXferBusy() { return songXferState == SongXfer::ARMING || songXferState == SongXfer::SENDING ||
+                             songXferState == SongXfer::FINALIZING; }
+
+// Validates the canonical 44-byte header and enforces the ONE format the Body
+// plays: 16 kHz / 16-bit / mono PCM. Leaves the file positioned at the payload.
+bool songValidateWav(File &f, uint32_t *pcmBytes, const char **err) {
+  uint8_t h[44];
+  if (f.size() < 45)                       { *err = "too-small";   return false; }
+  if (f.read(h, 44) != 44)                 { *err = "header-read"; return false; }
+  if (memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) { *err = "not-riff-wave"; return false; }
+  if (memcmp(h + 12, "fmt ", 4))           { *err = "no-fmt";      return false; }
+  uint16_t fmt      = h[20] | (h[21] << 8);
+  uint16_t channels = h[22] | (h[23] << 8);
+  uint32_t rate     = (uint32_t)h[24] | ((uint32_t)h[25] << 8) | ((uint32_t)h[26] << 16) | ((uint32_t)h[27] << 24);
+  uint16_t bits     = h[34] | (h[35] << 8);
+  if (fmt != 1)                            { *err = "not-pcm";     return false; }
+  if (channels != 1)                       { *err = "not-mono";    return false; }
+  if (rate != 16000)                       { *err = "not-16khz";   return false; }
+  if (bits != 16)                          { *err = "not-16bit";   return false; }
+  if (memcmp(h + 36, "data", 4))           { *err = "no-data";     return false; }
+  uint32_t dataSize = (uint32_t)h[40] | ((uint32_t)h[41] << 8) | ((uint32_t)h[42] << 16) | ((uint32_t)h[43] << 24);
+  if (dataSize == 0 || dataSize > f.size() - 44) dataSize = f.size() - 44;  // tolerate a slack size field
+  *pcmBytes = dataSize;
+  return true;  // positioned at byte 44 -- the WAV header is never transmitted
+}
+
+void songXferFinish(SongXfer result, const char *err) {
+  if (songFile) songFile.close();
+  songXferState = result;
+  songXferError = err ? err : "";
+  if (result == SongXfer::DONE) {
+    setLinkQuiet(false);  // clean finish -- the Body is already back in IDLE
+  } else {
+    // The Body is in DRAIN and exits only after BENCH_DRAIN_QUIET_MS (400ms)
+    // of SILENCE. Resuming diagnostics immediately would keep resetting its
+    // quiet timer and hold it in DRAIN indefinitely. Stay silent past that.
+    songUnquietAtMs = millis() + 800;
+  }
+  if (result == SongXfer::DONE) {
+    snprintf(songLoadedName, sizeof(songLoadedName), "%s", songXferName);
+    songReloadRequired = false;  // fresh, Body-verified clip
+    Serial.printf("[SONG] loaded \"%s\" %lu PCM bytes in %lus\n", songLoadedName,
+                  (unsigned long)songTotalPcm, (unsigned long)((millis() - songXferStartMs) / 1000));
+  } else {
+    songLoadedName[0] = '\0';  // Body's buffer is not trustworthy after a failure
+    {  // meaningful failure -- keep it where the user can find it later
+      static char why[DEBUG_MSG_MAX];
+      snprintf(why, sizeof(why), "Song load failed: %s", songXferError);
+      noteDebugEvent(DbgSource::Audio, DbgSeverity::Error, why);
+    }
+    Serial.printf("[SONG] transfer FAILED (%s) at %lu/%lu bytes\n", songXferError,
+                  (unsigned long)songAckOffset, (unsigned long)songTotalPcm);
+  }
+}
+
+void songSendChunk() {
+  uint32_t remaining = songTotalPcm - songAckOffset;
+  uint32_t want = remaining < songMaxChunk ? remaining : songMaxChunk;
+  if (want > sizeof(songChunk)) want = sizeof(songChunk);
+  int got = songFile.read(songChunk, want);
+  if (got != (int)want) { Serial.write('\n'); songXferFinish(SongXfer::FAILED, "sd-read"); return; }
+  Serial.printf("BW %lu %lu\n", (unsigned long)songAckOffset, (unsigned long)want);
+  Serial.write(songChunk, want);   // counted payload -- never delimiter-scanned
+  songXferLastMs = millis();
+}
+
+bool startSongPreload(const char *name) {
+  if (songXferBusy()) return false;
+  char path[96];
+  snprintf(path, sizeof(path), "%s/%s", AUDIO_SONGS_DIR, name);
+  songFile = SD.open(path);
+  if (!songFile) { Serial.printf("[SONG] cannot open %s\n", path); return false; }
+  const char *err = "";
+  if (!songValidateWav(songFile, &songTotalPcm, &err)) {
+    Serial.printf("[SONG] %s rejected: %s\n", name, err);
+    songFile.close();
+    return false;
+  }
+  snprintf(songXferName, sizeof(songXferName), "%s", name);
+  songAckOffset = 0;
+  songMaxChunk = 512;
+  songXferStartMs = songXferLastMs = millis();
+  songXferState = SongXfer::ARMING;
+  // Animations stop first: they are the loudest Serial source and the heaviest
+  // SD user, and both would fight this transfer.
+  manualAnimHold = true;
+  stopAnimations();
+  Serial.printf("[SONG] preloading \"%s\" %lu PCM bytes -- link goes quiet\n", name, (unsigned long)songTotalPcm);
+  Serial.flush();
+  setLinkQuiet(true);
+  Serial.printf("AUDIO_LOAD %lu\n", (unsigned long)songTotalPcm);
+  return true;
+}
+
+// Body replies arrive as ordinary newline-terminated text on the same UART.
+// Returns true if the line belonged to the transfer.
+bool handleSongXferLine(const String &line) {
+  // BODY-AUTHORITATIVE PLAYBACK STATE. Checked BEFORE the transfer-busy guard,
+  // because these arrive during normal operation too. The Display never claims
+  // PLAYING merely because it sent AUDIO_PLAY -- only the Body decides.
+  if (line.startsWith("STATE PLAYBACK ")) {
+    String what = line.substring(15);
+    if (what.startsWith("PLAYING")) {
+      applyBodyTransport(AudioTransport::PLAYING, 0);
+    } else if (what.startsWith("STOPPED")) {
+      // Ordinary stop / natural end. The Body's PSRAM clip SURVIVES this --
+      // deliberately does NOT clear songLoadedName.
+      applyBodyTransport(AudioTransport::STOPPED, 0);
+    } else if (what.startsWith("ERROR")) {
+      // The Body refused to play. The only way that happens for a clip we
+      // believed cached is that its PSRAM copy is gone (Body reset/reflash).
+      // Believe the Body: drop the stale belief so the next PLAY preloads.
+      if (songLoadedName[0]) {
+        Serial.printf("[SONG] Body reports no cached clip -- clearing stale \"%s\"\n", songLoadedName);
+        noteDebugEvent(DbgSource::Audio, DbgSeverity::Warn, "Song cache lost - reload required");
+        songLoadedName[0] = '\0';
+        songReloadRequired = true;
+      }
+      applyBodyTransport(AudioTransport::STOPPED, 0);
+    }
+    return true;
+  }
+  if (!songXferBusy()) return false;
+  if (line.startsWith("[BENCH AUDIO] READY")) {
+    // READY <total> <maxChunk> <ring> -- adopt the Body's negotiated bound.
+    int sp = line.indexOf(' ', 20);
+    if (sp > 0) {
+      uint32_t mc = (uint32_t)line.substring(sp + 1).toInt();
+      if (mc >= 64 && mc <= sizeof(songChunk)) songMaxChunk = mc;
+    }
+    songXferState = SongXfer::SENDING;
+    songSendChunk();
+    return true;
+  }
+  if (line.startsWith("ACK ")) {
+    songAckOffset = (uint32_t)line.substring(4).toInt();
+    songXferLastMs = millis();
+    if (songAckOffset >= songTotalPcm) { songXferState = SongXfer::FINALIZING; Serial.print(F("BE\n")); }
+    else songSendChunk();
+    return true;
+  }
+  if (line.startsWith("[BENCH AUDIO] COMPLETE")) { songXferFinish(SongXfer::DONE, nullptr); return true; }
+  if (line.startsWith("[BENCH AUDIO] ERR"))      { songXferFinish(SongXfer::FAILED, "body-err"); return true; }
+  return false;
+}
+
+void updateSongXfer(uint32_t now) {
+  if (songUnquietAtMs && (int32_t)(now - songUnquietAtMs) >= 0) {
+    songUnquietAtMs = 0;
+    setLinkQuiet(false);  // Body has had time to complete DRAIN -> IDLE
+  }
+  if (!songXferBusy()) return;
+  if (now - songXferLastMs > SONG_XFER_TIMEOUT_MS) {
+    Serial.write('\n');                 // land on a clean framing boundary
+    Serial.print(F("AUDIO_ABORT\n"));   // let the Body DRAIN
+    songXferFinish(SongXfer::FAILED, "timeout");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// microSD Audio Library backend (V1). Registered with AudioUiState, which stays
+// hardware-free; this is the only place that touches SD for the library.
+//
+// Reads ONLY the 44-byte WAV header per file to derive duration. A single song
+// is ~2.8 MB against a ~200 KB heap, so payload is NEVER loaded here -- the UI
+// lists files, it does not open audio.
+uint16_t wavDurationSeconds(File &f) {
+  uint8_t h[44];
+  if (f.size() < 44) return 0;
+  if (f.read(h, 44) != 44) return 0;
+  if (memcmp(h, "RIFF", 4) != 0 || memcmp(h + 8, "WAVE", 4) != 0) return 0;  // not a RIFF/WAVE
+  uint32_t byteRate = (uint32_t)h[28] | ((uint32_t)h[29] << 8) | ((uint32_t)h[30] << 16) | ((uint32_t)h[31] << 24);
+  uint32_t dataSize = (uint32_t)h[40] | ((uint32_t)h[41] << 8) | ((uint32_t)h[42] << 16) | ((uint32_t)h[43] << 24);
+  if (byteRate == 0) return 0;
+  uint32_t secs = dataSize / byteRate;
+  return secs > 65535 ? 0 : (uint16_t)secs;
+}
+
+void scanSdAudioLibrary() {
+  File dir = SD.open(AUDIO_SONGS_DIR);
+  if (!dir) { Serial.printf("[AUDIO] library: %s not present\n", AUDIO_SONGS_DIR); return; }
+  if (!dir.isDirectory()) { dir.close(); return; }
+  int found = 0, skipped = 0;
+  for (File e = dir.openNextFile(); e; e = dir.openNextFile()) {
+    if (e.isDirectory()) { skipped++; e.close(); continue; }   // ignore subdirectories
+    const char *n = e.name();
+    const char *slash = strrchr(n, '/');
+    if (slash) n = slash + 1;                                   // some cores return a full path
+    size_t len = strlen(n);
+    // .wav only, case-insensitive. Anything else is silently ignored rather
+    // than listed as a row the user cannot play.
+    if (len > 4 && strcasecmp(n + len - 4, ".wav") == 0) {
+      if (audioLibraryAdd(AudioCategory::SONGS, n, wavDurationSeconds(e))) found++;
+      else { skipped++; Serial.println(F("[AUDIO] library full -- extra songs not listed")); }
+    } else {
+      skipped++;
+    }
+    e.close();
+  }
+  dir.close();
+  Serial.printf("[AUDIO] library scan: %d song(s), %d ignored\n", found, skipped);
+  // RECORDINGS deliberately stays empty: the Body owns the PSRAM recording and
+  // does not name it. Inventing a filename here would be the same lie the mock
+  // rows were removed for.
+}
+
 namespace audioui {
 constexpr int PANEL_INNER_W = 284;
 constexpr int BTN_H = 52;      // transport controls -- enlarged with the space the shell no longer takes
@@ -2658,7 +2912,17 @@ void refreshAll() {
 
   const AudioFileEntry *file = audioSelectedFile();
   if (selectedNameLabel) {
-    lv_label_set_text(selectedNameLabel, file ? file->name : "No file selected");
+    static char sel[64];
+    if (songXferBusy()) {
+      snprintf(sel, sizeof(sel), "Loading to Sunny... %d%%", songProgressPercent());
+    } else if (songReloadRequired && file && audioSelectedCategory() == AudioCategory::SONGS) {
+      snprintf(sel, sizeof(sel), "%s  (Reload required)", file->name);
+    } else if (file && audioSelectedCategory() == AudioCategory::SONGS && songIsLoaded(file->name)) {
+      snprintf(sel, sizeof(sel), "%s  (Ready)", file->name);
+    } else {
+      snprintf(sel, sizeof(sel), "%s", file ? file->name : "No file selected");
+    }
+    lv_label_set_text(selectedNameLabel, sel);
   }
   // With an empty library these act on nothing, so they are HIDDEN rather than
   // left looking pressable. A control that visibly does nothing when tapped
@@ -2815,16 +3079,23 @@ void buildSelectedPanel(lv_obj_t *content) {
   lv_obj_set_width(selectedNameLabel, lv_pct(100));
 
   lv_obj_t *row = makeRow(panel, LV_FLEX_ALIGN_SPACE_BETWEEN);
-  // The library list is still mock (no SD backend yet), but PLAY/STOP here
-  // operate the SAME real Body recorder as the RECORDER panel rather than
-  // pretending to play a file that does not exist on this board.
+  // SONGS are real microSD files: PLAY preloads the clip into the Body's PSRAM
+  // over P2 (first time only) and then asks the Body to play it. RECORDINGS
+  // still drive the Body recorder exactly as before. The UI never claims
+  // PLAYING on its own -- the Body confirms via STATE PLAYBACK.
   makeAudioButton(row, "PLAY", 90, COL_GREEN, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO SEL PLAY");
-    sendRecordCommand("PLAY");
+    if (audioSelectedCategory() != AudioCategory::SONGS) { sendRecordCommand("PLAY"); return; }
+    const AudioFileEntry *file = audioSelectedFile();
+    if (!file) return;
+    if (songXferBusy()) return;                       // already loading; ignore repeat taps
+    if (songIsLoaded(file->name)) Serial.print(F("AUDIO_PLAY\n"));  // cached in PSRAM -- instant
+    else { songReloadRequired = false; startSongPreload(file->name); }  // explicit user action
   }, nullptr, BTN_H_SMALL);
   makeAudioButton(row, "STOP", 90, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
     logNavTouch("AUDIO SEL STOP");
-    sendRecordCommand("STOP");
+    if (audioSelectedCategory() != AudioCategory::SONGS) { sendRecordCommand("STOP"); return; }
+    Serial.print(F("AUDIO_STOP\n"));
   }, nullptr, BTN_H_SMALL);
   makeAudioButton(row, "LOOP", 90, COL_SUNFLOWER, COL_CHARCOAL, [](lv_event_t *) {
     logNavTouch("AUDIO SEL LOOP");
@@ -2967,6 +3238,78 @@ void audioTick(lv_timer_t *) {
 }
 }  // namespace audioui
 
+// ---------------------------------------------------------------------------
+// DIAG -> DEBUG HISTORY. Answers "what meaningful thing went wrong recently?"
+// on the device, without a serial cable. Deliberately NOT a console mirror.
+//
+// The list is rebuilt from the ring on open / on change rather than keeping a
+// permanent LVGL object per slot: 32 live label objects would sit in the heap
+// forever for a screen that is usually closed, and contiguous heap is this
+// board's binding resource.
+lv_obj_t *debugListPanel = nullptr;
+lv_obj_t *debugEmptyLabel = nullptr;
+
+void rebuildDebugList() {
+  if (!debugListPanel) return;
+  lv_obj_clean(debugListPanel);
+  debugEmptyLabel = nullptr;
+  int n = debugHistoryCount();
+  if (n == 0) {
+    debugEmptyLabel = makeLabel(debugListPanel, "No events recorded.", COL_MUTED);
+    makeLabel(debugListPanel, "Problems appear here as they happen.", COL_MUTED);
+    return;
+  }
+  for (int i = 0; i < n; i++) {          // index 0 = newest
+    const DebugEntry *e = debugHistoryItem(i);
+    if (!e) break;
+    static char row[80];
+    snprintf(row, sizeof(row), "%02u:%02u  %-7s %-5s %s",
+             (unsigned)(e->uptimeSec / 60), (unsigned)(e->uptimeSec % 60),
+             debugSourceName(e->source), debugSeverityName(e->severity), e->msg);
+    uint32_t col = e->severity == DbgSeverity::Error ? 0xE5534B
+                 : e->severity == DbgSeverity::Warn  ? COL_SUNFLOWER : COL_MUTED;
+    lv_obj_t *lbl = makeLabel(debugListPanel, row, col);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(lbl, lv_pct(100));
+  }
+}
+
+// Single entry point for history: append, and live-refresh only if the user is
+// currently looking at the screen.
+void noteDebugEvent(DbgSource src, DbgSeverity sev, const char *msg) {
+  debugLog(src, sev, (uint32_t)(millis() / 1000), msg);
+  if (debugScreen && lv_screen_active() == debugScreen) rebuildDebugList();
+}
+
+void buildDebugScreen() {
+  lv_obj_t *content = nullptr;
+  // Focused tool shell -- no root HOME/STATUS/DIAG hitboxes inside.
+  debugScreen = buildToolScreen("DEBUG HISTORY", [](lv_event_t *) {
+    logNavTouch("DEBUG BACK");
+    showDiagScreen();
+  }, &content);
+
+  lv_obj_t *panel = makePanel(content);
+  makeLabel(panel, "RECENT EVENTS", COL_MUTED);
+  debugListPanel = panel;
+  rebuildDebugList();
+
+  lv_obj_t *row = audioui::makeRow(content, LV_FLEX_ALIGN_SPACE_BETWEEN);
+  audioui::makeAudioButton(row, "CLEAR HISTORY", 200, COL_CHARCOAL, 0xFFFFFF, [](lv_event_t *) {
+    logNavTouch("DEBUG CLEAR");
+    debugHistoryClear();      // static ring only -- nothing persistent to delete
+    rebuildDebugList();
+  }, nullptr, audioui::BTN_H_SMALL);
+}
+
+void showDebugScreen() {
+  Serial.println(F("[SCREEN] DEBUG HISTORY"));
+  stopAnimations();           // same discipline as STATUS/DIAG/AUDIO
+  rebuildDebugList();         // reflect anything logged while the screen was closed
+  lv_screen_load(debugScreen);
+}
+
 void buildAudioScreen() {
   lv_obj_t *content = nullptr;
   // FOCUSED TOOL SHELL, not the root stage shell. buildStageScreen() would
@@ -3094,6 +3437,10 @@ void buildDiagScreen() {
   makeNavCard(content, "AUDIO / RECORDER", "Record, library, playback FX.", [](lv_event_t *) {
     logNavTouch("DIAG AUDIO");
     showAudioScreen();
+  });
+  makeNavCard(content, "DEBUG HISTORY", "Recent warnings and errors.", [](lv_event_t *) {
+    logNavTouch("DIAG DEBUG");
+    showDebugScreen();
   });
 
   addNavSelectionOverlay(diagScreen, 2);  // DIAG active
@@ -3384,53 +3731,43 @@ void exitOtaMode() {
 }
 #endif
 
-// ---------------------------------------------------------------------------
-// microSD Audio Library backend (V1). Registered with AudioUiState, which stays
-// hardware-free; this is the only place that touches SD for the library.
-//
-// Reads ONLY the 44-byte WAV header per file to derive duration. A single song
-// is ~2.8 MB against a ~200 KB heap, so payload is NEVER loaded here -- the UI
-// lists files, it does not open audio.
-constexpr char AUDIO_SONGS_DIR[] = "/sunny/audio/songs";
+// Brief, non-modal notice. ONE transient label on the active screen, removed by
+// a one-shot timer -- deliberately not a modal/overlay framework. It exists so a
+// rejected action is visible the moment it happens, without the user having to
+// open Debug History.
+lv_obj_t *noticeLabel = nullptr;
+lv_timer_t *noticeTimer = nullptr;
 
-uint16_t wavDurationSeconds(File &f) {
-  uint8_t h[44];
-  if (f.size() < 44) return 0;
-  if (f.read(h, 44) != 44) return 0;
-  if (memcmp(h, "RIFF", 4) != 0 || memcmp(h + 8, "WAVE", 4) != 0) return 0;  // not a RIFF/WAVE
-  uint32_t byteRate = (uint32_t)h[28] | ((uint32_t)h[29] << 8) | ((uint32_t)h[30] << 16) | ((uint32_t)h[31] << 24);
-  uint32_t dataSize = (uint32_t)h[40] | ((uint32_t)h[41] << 8) | ((uint32_t)h[42] << 16) | ((uint32_t)h[43] << 24);
-  if (byteRate == 0) return 0;
-  uint32_t secs = dataSize / byteRate;
-  return secs > 65535 ? 0 : (uint16_t)secs;
+void clearTransientNotice() {
+  if (noticeLabel) { lv_obj_delete(noticeLabel); noticeLabel = nullptr; }
+  if (noticeTimer) { lv_timer_delete(noticeTimer); noticeTimer = nullptr; }
 }
 
-void scanSdAudioLibrary() {
-  File dir = SD.open(AUDIO_SONGS_DIR);
-  if (!dir) { Serial.printf("[AUDIO] library: %s not present\n", AUDIO_SONGS_DIR); return; }
-  if (!dir.isDirectory()) { dir.close(); return; }
-  int found = 0, skipped = 0;
-  for (File e = dir.openNextFile(); e; e = dir.openNextFile()) {
-    if (e.isDirectory()) { skipped++; e.close(); continue; }   // ignore subdirectories
-    const char *n = e.name();
-    const char *slash = strrchr(n, '/');
-    if (slash) n = slash + 1;                                   // some cores return a full path
-    size_t len = strlen(n);
-    // .wav only, case-insensitive. Anything else is silently ignored rather
-    // than listed as a row the user cannot play.
-    if (len > 4 && strcasecmp(n + len - 4, ".wav") == 0) {
-      if (audioLibraryAdd(AudioCategory::SONGS, n, wavDurationSeconds(e))) found++;
-      else { skipped++; Serial.println(F("[AUDIO] library full -- extra songs not listed")); }
-    } else {
-      skipped++;
-    }
-    e.close();
-  }
-  dir.close();
-  Serial.printf("[AUDIO] library scan: %d song(s), %d ignored\n", found, skipped);
-  // RECORDINGS deliberately stays empty: the Body owns the PSRAM recording and
-  // does not name it. Inventing a filename here would be the same lie the mock
-  // rows were removed for.
+void showTransientNotice(const char *msg) {
+  lv_obj_t *scr = lv_screen_active();
+  if (!scr || !msg) return;
+  clearTransientNotice();
+  noticeLabel = lv_label_create(scr);
+  lv_label_set_text(noticeLabel, msg);
+  lv_obj_set_style_text_font(noticeLabel, &lv_font_montserrat_10, 0);
+  lv_obj_set_style_text_color(noticeLabel, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_color(noticeLabel, lv_color_hex(0xE5534B), 0);
+  lv_obj_set_style_bg_opa(noticeLabel, LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_all(noticeLabel, 4, 0);
+  lv_obj_set_style_radius(noticeLabel, 4, 0);
+  lv_obj_clear_flag(noticeLabel, LV_OBJ_FLAG_CLICKABLE);  // never steal a tap
+  lv_obj_align(noticeLabel, LV_ALIGN_TOP_MID, 0, 2);
+  lv_obj_move_foreground(noticeLabel);
+  noticeTimer = lv_timer_create([](lv_timer_t *) { clearTransientNotice(); }, 3000, nullptr);
+  lv_timer_set_repeat_count(noticeTimer, 1);
+}
+
+// Body ERR replies land here: the user is told immediately AND the event is
+// kept in Debug History. Both, deliberately -- Debug History must never be the
+// only way to discover that an action failed.
+void linkErrorSink(const char *friendly, DbgSeverity sev) {
+  noteDebugEvent(DbgSource::Body, sev, friendly);
+  showTransientNotice(friendly);   // brief, non-modal
 }
 
 void setup() {
@@ -3490,11 +3827,13 @@ void setup() {
   // LOADING (60s approved boot sequence, logo showcase) -> HOME.
   // Must precede buildAudioScreen(), which calls refreshLibrary() during
   // construction -- registering afterwards would leave the first scan empty.
+  setLinkErrorSink(linkErrorSink);  // Body ERR -> banner + Debug History
   setAudioLibraryProvider(scanSdAudioLibrary);
   buildHomeScreen();
   buildStatusScreen();
   buildDiagScreen();
   buildAudioScreen();  // DIAG sub-screen; built once here like the others
+  buildDebugScreen();  // DIAG sub-screen; same pattern
   // Screens allocate from the system heap (LV_STDLIB_CLIB, see lv_conf.h), and
   // the animation prefetch buffer is sized from whatever is left -- so the
   // post-construction figure is the one that actually predicts animation
@@ -3526,6 +3865,17 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  {  // link lost/restored EDGES only -- never the PING/PONG traffic itself
+    static bool wasLinked = false, everChecked = false;
+    bool nowLinked = isBodyLinked();
+    if (!everChecked) { everChecked = true; wasLinked = nowLinked; }
+    else if (nowLinked != wasLinked) {
+      wasLinked = nowLinked;
+      noteDebugEvent(DbgSource::Link, nowLinked ? DbgSeverity::Info : DbgSeverity::Warn,
+                     nowLinked ? "Body link restored" : "Body link lost");
+    }
+  }
+  updateSongXfer(now);
   updateSunnyNetwork(now);  // Wi-Fi retry + ArduinoOTA.handle(); outside animTick/LVGL render
   updateDisplayManager(now);
   updateActiveScreen();
@@ -3544,7 +3894,7 @@ void loop() {
   if (Serial.available()) {
     String line = Serial.readStringUntil('\n');
     line.trim();
-    if (line.length() > 0 && !handleSerialFileTransferLine(line)) {
+    if (line.length() > 0 && !handleSongXferLine(line) && !handleSerialFileTransferLine(line)) {
       if (line.startsWith("SFX ANIM") && !stagePowerOnDone)
         Serial.println(F("[ANIM] not ready (loading/stage power-on still running)"));
       // dev triggers mirror the physical buttons exactly: exit any auto-cycle first
@@ -3563,6 +3913,11 @@ void loop() {
       else if (line == "SFX OTA") enterOtaMode();
       else if (line == "SFX OTA EXIT") exitOtaMode();
 #endif
+      else if (line.startsWith("SFX SONG LOAD ")) startSongPreload(line.substring(14).c_str());
+      else if (line == "SFX SONG PLAY") Serial.print(F("AUDIO_PLAY\n"));
+      else if (line == "SFX SONG STOP") Serial.print(F("AUDIO_STOP\n"));
+      else if (line == "SFX SONG STATUS")
+        Serial.printf("[SONG] state=%d loaded=\"%s\" %d%%\n", (int)songXferState, songLoadedName, songProgressPercent());
       else if (line == "SFX JITTER") jitReport();
       else if (line == "SFX JRESET") { jitReset(); statRendered = statSkipped = statRenderSumMs = statRenderMaxMs = statSyncFallback = 0; animHeapMin = 0xFFFFFFFF; Serial.println(F("[JIT] reset")); }
       else if (line == "SFX HEAP") Serial.printf("[SYSTEM] free heap %lu largest %lu minEver %lu\n",
@@ -3596,7 +3951,7 @@ void loop() {
       // exists for this). Tried last, after every "SFX ..." prefix, so a bare
       // "PING"/"PONG"/"STATUS ..." line from the body controller (or a human
       // testing by hand) is recognized without colliding with dev commands.
-      else if (!handleLinkLine(line))
+      else if (!handleLinkLine(line) && !linkQuiet())
         Serial.printf("[LINK] unrecognized line: %s\n", line.c_str());
     }
   }

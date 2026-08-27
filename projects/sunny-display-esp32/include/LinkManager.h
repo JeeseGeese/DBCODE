@@ -1,4 +1,5 @@
 #pragma once
+#include "DebugHistory.h"
 
 #include <Arduino.h>
 
@@ -135,6 +136,20 @@ bool handleLinkLine(const String &line);
 
 // Sends "PING\n". Logs "[LINK] TX PING".
 void sendLinkPing();
+
+// P2 BINARY TRANSFER GATE. The Display's link IS UART0 -- the same wire that
+// carries every debug line. During a binary song preload, ANY stray Serial
+// output would be injected straight into the Body's framed payload stream and
+// corrupt the chunk (the loader treats a mismatch as an error, never a seek).
+// While quiet is set, the heartbeat and its logging are suppressed; the reader
+// stays active so ACK/READY/COMPLETE lines are still processed.
+void setLinkQuiet(bool quiet);
+
+// Body ERR replies become one short human line here. main.cpp's sink shows a
+// brief banner AND appends to Debug History, so rejections are never silent.
+void setLinkErrorSink(void (*fn)(const char *, DbgSeverity));
+void noteLinkError(const char *friendly, DbgSeverity sev);
+bool linkQuiet();
 
 // Sends "GET_STATUS\n". Logs "[LINK] TX GET_STATUS". Call when the link
 // first comes online and whenever the Status screen is opened, so its

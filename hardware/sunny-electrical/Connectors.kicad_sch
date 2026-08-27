@@ -1,0 +1,35 @@
+(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "41f6d326-6fe4-5930-b283-5617e4de36dc")
+	(paper "A3")
+	(title_block
+		(title "Sunny - Connector / Harness Pinouts")
+		(date "2026-08-27")
+		(rev "A")
+		(company "Sunny - canonical electrical source of truth")
+		(comment 1 "Generated from DBCODE repo source + docs/current. Unrecorded facts are marked TODO VERIFY.")
+	)
+	(lib_symbols
+	)
+	(text "CONNECTOR / HARNESS PINOUTS"
+		(exclude_from_sim no)
+		(at 20.32 17.78 0)
+		(effects (font (size 3 3) (bold yes)) (justify left top))
+		(uuid "3221f681-3293-5471-88f3-5dd12566c0f1")
+	)
+	(text "P2  BODY <-> DISPLAY LINK        4-pin, on the Display board, silkscreened 'Serial Port'\n    ORDER CONFIRMED - physically validated 2026-08-17\n\n    Pin  Signal        Display side              Body side          Direction\n    ---  ------------  ------------------------  -----------------  -------------------------\n     1   +5V           external in, via FET Q5   +5V_SUNNY rail     power  Sunny -> Display\n     2   GND           module GND                common GND         reference\n     3   TXD0          GPIO1                     GPIO12  Serial1 RX Display -> Body\n     4   RXD0          GPIO3                     GPIO13  Serial1 TX Body    -> Display\n\n    115200 baud, newline-delimited ASCII. TX and RX cross exactly once, at this connector:\n    Display TXD0 lands on a Body RX pin and Body TX lands on Display RXD0. There is no\n    TX-to-TX or RX-to-RX path anywhere in this design.\n\n    P2 IS the Display's UART0 - the same port as its USB-C console, not a second UART.\n    Reconnect order after flashing: GND first, then +5V. Pins 3/4 are not sequence-sensitive."
+		(exclude_from_sim no)
+		(at 20.32 30.48 0)
+		(effects (font (size 1.6 1.6)) (justify left top))
+		(uuid "aebe3d73-bcbe-542a-a783-d6dd0a7735af")
+	)
+	(text "EVERY OTHER CONNECTOR - TODO VERIFY PHYSICAL PIN ORDER\n\n    The current build is breadboard and Dupont wiring. No connector part number, housing,\n    keying or physical pin order is recorded anywhere in the repository for any of these.\n    They are drawn on their functional sheets as in-line harness connectors on named nets,\n    which is electrically correct and physically unspecified. Fill this table in from the\n    real hardware before building a harness or a PCB.\n\n    Ref  Sheet          Nets carried                             Physical pin order\n    ---  -------------  ---------------------------------------  --------------------------\n    J1   Power          +5V_SUNNY, GND                           TODO VERIFY  (entry point\n                                                                 itself is unrecorded)\n    J2   Audio          SPK_OUT_P, SPK_OUT_N                     TODO VERIFY  (which pin is +)\n    J3   Motor          MOTOR_OUT1, MOTOR_OUT2                   TODO VERIFY  (sets which\n                                                                 direction is 'forward')\n    J4   LEDs_Buttons   +5V_SUNNY, GND, LED_DATA_R               TODO VERIFY\n    J5   LEDs_Buttons   BTN_MODE, BTN_MUTE, BTN_BRIGHT, BTN4,    TODO VERIFY  (a shared GND\n                        GND                                      return is assumed, not known)\n    J6   Display        +5V_SUNNY, GND, P2_BODY_RX, P2_BODY_TX   CONFIRMED - see above\n    J8   Display        DISP_USBC_VBUS, GND                      on-module USB-C receptacle\n    ---  Future_Pi      none                                     not designed - see that sheet\n\n    Wire gauge for the 5V/GND runs is also unrecorded, and matters: POWER.md's open\n    investigation lists Dupont and breadboard contact resistance as live suspects for the\n    combined-load brownouts. Record the gauge you use."
+		(exclude_from_sim no)
+		(at 20.32 106.68 0)
+		(effects (font (size 1.6 1.6)) (justify left top))
+		(uuid "af53f577-f410-5e96-a86c-2045eac12481")
+	)
+	(embedded_fonts no)
+)

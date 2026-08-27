@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "sunny")(type "KiCad")(uri "${KIPRJMOD}/library/sunny_symbols.kicad_sym")(options "")(descr "Sunny project symbols"))
+)
